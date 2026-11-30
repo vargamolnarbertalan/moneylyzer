@@ -202,15 +202,23 @@ class DailyHistoryTests(unittest.TestCase):
         with mock.patch.object(live, "newest_yahoo", return_value="2026-01-02"):
             self.assertEqual(self.run_daily(hub, 1.0), ["5y"])  # one month would leave a hole behind
 
-    def test_imported_prices_are_kept(self):
+    def test_yahoo_wins_on_its_dates_imports_fill_the_rest(self):
+        # owner decision 2026-11-30: an imported close on another scale between Yahoo's adjusted ones is a fake jump
         mine = self.days[-10]
-        db.save_prices("N", pd.DataFrame({"date": [mine], "close": [777.0], "currency": "USD"}), live.IMPORTED)
+        weekend = (mine + pd.Timedelta(days=(5 - mine.weekday()) % 7 or 7)).date().isoformat()  # a Saturday: no Yahoo close
+        db.save_prices("N", pd.DataFrame({"date": [mine, weekend], "close": [77.7, 77.7], "currency": "USD"}), live.IMPORTED)
         hub = live.LiveHub()
         hub._daily_full.add("N")
-        self.assertEqual(self.run_daily(hub, 1.0), ["1mo"])  # their own close is no sign of a re-adjustment
+        self.assertEqual(self.run_daily(hub, 1.0), ["1mo"])  # an imported close is no sign of a re-adjustment
         prices = db.get_prices("N").set_index("date")
-        self.assertEqual(prices.loc[mine.date().isoformat(), "close"], 777.0)
-        self.assertEqual(prices.loc[mine.date().isoformat(), "source"], live.IMPORTED)
+        self.assertEqual((prices.loc[mine.date().isoformat(), "close"], prices.loc[mine.date().isoformat(), "source"]),
+                         (1000.0, live.YAHOO))
+        self.assertEqual((prices.loc[weekend, "close"], prices.loc[weekend, "source"]), (77.7, live.IMPORTED))
+
+    def test_a_full_download_reaches_back_to_the_oldest_imported_close(self):
+        old = (self.days[0] - pd.DateOffset(years=7)).date().isoformat()  # imported, older than any Yahoo close
+        db.save_prices("N", pd.DataFrame({"date": [old], "close": [5.0], "currency": "USD"}), live.IMPORTED)
+        self.assertEqual(live.full_period("N"), ("10y", old))
 
     def test_readjusted_ignores_the_newest_day_and_tiny_rounding(self):
         frame = pd.DataFrame({"date": self.days[-5:], "close": [1000.0, 1000.0005, 1000.0, 1000.0, 990.0]})

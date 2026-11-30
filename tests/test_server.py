@@ -184,6 +184,17 @@ class ApiTests(unittest.TestCase):
         r = self.client.post("/api/instruments/NOCOST/record-to-buy", json={"buy_date": "2026-01-02", "unit_price": 4}, headers=H)
         self.assertEqual(r.status_code, 200)
 
+    def test_a_price_import_keeps_yahoos_close_on_its_dates(self):
+        self.setup_account()
+        from server import live
+        db.upsert_instrument({"instrument_id": "Y", "name": "Y", "asset_type": "stock", "currency": "USD", "market_symbol": "YY"})
+        db.save_prices("Y", pd.DataFrame({"date": ["2025-03-03"], "close": [100.0], "currency": "USD"}), live.YAHOO)
+        csv = "instrument_id,date,close,currency\nY,2025-03-03,10,USD\nY,2025-03-04,11,USD\n"
+        r = self.client.post("/api/import/prices", files={"file": ("p.csv", io.BytesIO(csv.encode()), "text/csv")}, headers=H)
+        self.assertEqual(r.json(), {"imported": 1, "kept_yahoo": 1})
+        prices = db.get_prices("Y").set_index("date")
+        self.assertEqual((prices.loc["2025-03-03", "close"], prices.loc["2025-03-04", "close"]), (100.0, 11.0))
+
     def test_buys_only_review_fixes(self):
         self.setup_account()
         # a recorded cost is used, never overridden; an infinite price never stored
