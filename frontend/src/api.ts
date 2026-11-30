@@ -454,6 +454,8 @@ export interface ProposalCard {
   confirm?: string;
   /** A buy or sale whose date wasn't given: the card shows a date field and sends the date with its payload. */
   needs_date?: boolean;
+  /** The date picked when such a card was applied (saved with its status). */
+  picked_date?: string;
   status: "pending" | "applied" | "dismissed" | "adjusted";
 }
 
@@ -470,7 +472,7 @@ export interface ProposalChange {
 
 /** The body for the app's own endpoint, built by the server from today's state (holdings and transactions). */
 export type ProposalApply = Partial<InstrumentInput> &
-  Partial<LotInput> & { instrument_id?: string; confirm_purchases?: number; lot_id?: number };
+  Partial<LotInput> & { instrument_id?: string; confirm_purchases?: number; lot_id?: number; preferences?: Partial<Preferences> };
 
 export type ProposalPreview =
   | {
@@ -721,8 +723,11 @@ export const endpoints = {
   conversation: (id: string) => api.get<SavedConversation>(`/api/advisor/conversations/${encodeURIComponent(id)}`),
   proposalPreview: (type: ProposalCard["type"], payload: ProposalCard["payload"]) =>
     api.post<ProposalPreview>("/api/advisor/proposals/preview", { type, payload }),
-  proposalStatus: (conversationId: string, proposalId: string, status: Exclude<ProposalCard["status"], "pending">) =>
-    api.post<{ ok: true }>(`/api/advisor/conversations/${encodeURIComponent(conversationId)}/proposals/${encodeURIComponent(proposalId)}`, { status }),
+  proposalStatus: (conversationId: string, proposalId: string, status: Exclude<ProposalCard["status"], "pending">, pickedDate?: string) =>
+    api.post<{ ok: true }>(`/api/advisor/conversations/${encodeURIComponent(conversationId)}/proposals/${encodeURIComponent(proposalId)}`, {
+      status,
+      picked_date: pickedDate ?? null,
+    }),
   deleteConversation: (id: string) => api.del<{ ok: boolean }>(`/api/advisor/conversations/${encodeURIComponent(id)}`),
   deleteAllConversations: () => api.del<{ deleted: number }>("/api/advisor/conversations"),
 };

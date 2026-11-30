@@ -117,27 +117,29 @@ def _preferences(obj: dict, state: dict) -> dict:
         raise Invalid("it names no preference to change")
     current = state["preferences"]
     notes_now = current.get("notes", "")
-    changes, rows = {}, []
+    changes, rows, saved = {}, [], {}
+    # notes_was: the notes this card was made against (stored by the card, never needed from the model). Today's
+    # notes must still be exactly those: a second Apply (another tab) adds nothing, and a card made before the user
+    # cut or cleared them can't bring the old text back (as with a holding's notes).
+    if "notes_was" in asked and asked["notes_was"] != notes_now:
+        raise Invalid("your notes changed since this was suggested")
     for key, value in asked.items():
         if key in OWNER_ONLY:
             raise Invalid(f"{OWNER_ONLY[key]} can only be switched by you, in Settings → AI analyst persona")
-        if key in ("notes_add", "notes"):
-            # notes_add: what the model sends. notes: the whole new text, as a stored card's payload holds it; it
-            # must still start with today's notes, so a card made before the user edited them can't undo the edit.
-            if "notes" in changes:
-                raise Invalid("it changes the notes twice")
-            if key == "notes_add":
-                value = f"{notes_now} {_text(value, MAX_NOTES_ADD_CHARS, 'the text to add to your notes')}".strip()
-            else:
-                value = _text(value, MAX_NOTES_CHARS, "the notes")
-                added = len(value) - len(notes_now) - (1 if notes_now else 0)  # the joining space
-                if not value.startswith(notes_now) or added > MAX_NOTES_ADD_CHARS:
-                    raise Invalid("it would change or remove part of your notes; it may only add to them")
-            if len(value) > MAX_NOTES_CHARS:
+        if key == "notes":  # a card from before 2026-11-30 kept the whole new text, which could restore cut text
+            raise Invalid("it was suggested by an older version of Moneylyzer; ask again")
+        if key == "notes_was":
+            if "notes_add" not in asked:
+                raise Invalid("it lacks a field it needs")
+            continue
+        if key == "notes_add":  # a card adds to the notes; it never replaces or shortens them
+            added = _text(value, MAX_NOTES_ADD_CHARS, "the text to add to your notes")
+            new = f"{notes_now} {added}".strip()
+            if len(new) > MAX_NOTES_CHARS:
                 raise Invalid(f"your notes would be longer than {MAX_NOTES_CHARS} characters")
-            if value != notes_now:
-                changes["notes"] = value
-                rows.append({"label": "Add to your notes", "before": None, "after": value[len(notes_now):].strip()})
+            changes["notes_add"], changes["notes_was"] = added, notes_now
+            saved["notes"] = new
+            rows.append({"label": "Add to your notes", "before": None, "after": added})
             continue
         if key not in PREFERENCE_LABELS:
             raise Invalid("it tries to change a setting the AI analyst may not suggest changing")
@@ -149,13 +151,16 @@ def _preferences(obj: dict, state: dict) -> dict:
             value = _text(value, MAX_COUNTRY_CHARS, label.lower())
         if value == current.get(key, ""):
             continue  # already so: not a change
-        changes[key] = value
+        changes[key] = saved[key] = value
         rows.append({"label": label, "before": _shown(key, current.get(key, "")), "after": _shown(key, value)})
     if not changes:
         raise Invalid("nothing would change: the preferences are already set that way")
     summary = (("Add to your notes" if rows[0]["label"] == "Add to your notes" else f"Change your {rows[0]['label'].lower()}")
                if len(rows) == 1 else "Change your investing preferences")
-    return {"type": "preferences.update", "payload": {"changes": changes}, "summary": summary, "changes": rows}
+    # apply: what the settings endpoint stores (the server merges: only these keys change); the notes in full,
+    # built here from today's notes, never from the stored card
+    return {"type": "preferences.update", "payload": {"changes": changes}, "apply": {"preferences": saved},
+            "summary": summary, "changes": rows}
 
 
 def _base_currency(obj: dict, state: dict) -> dict:
@@ -573,7 +578,7 @@ def _simulate(state: dict, card: dict) -> None:
     elif card["type"] == "rules.add":
         state["rules"] = [*state["rules"], card["payload"]["rule"]]
     elif card["type"] == "preferences.update":
-        state["preferences"] = {**state["preferences"], **card["payload"]["changes"]}
+        state["preferences"] = {**state["preferences"], **card["apply"]["preferences"]}
     elif card["type"] == "purchase.add":
         h = holdings[a["instrument_id"]]
         held = h["units"] if h["lots"] else 0.0

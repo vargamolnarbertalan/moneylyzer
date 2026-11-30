@@ -496,7 +496,8 @@ class ReviewCycleTwoTests(unittest.TestCase):
         st = state(preferences={**normalize_preferences({}), "notes": "N"})
         notes = "".join(block({"type": "preferences.update", "changes": {"notes_add": a}, "reason": "x"}) for a in ("A", "B"))
         _, cards, _ = proposals.parse(notes, st)
-        self.assertEqual([c["payload"]["changes"]["notes"] for c in cards], ["N A", "N A B"])
+        self.assertEqual([c["apply"]["preferences"]["notes"] for c in cards], ["N A", "N A B"])
+        self.assertEqual(cards[1]["payload"]["changes"]["notes_was"], "N A")  # made against what the first leaves
         st["preferences"] = {**st["preferences"], "notes": "N A"}  # the first card applied
         self.assertTrue(proposals.preview("preferences.update", cards[1]["payload"], st)["ok"])
         from analyzer.persona import MAX_RULES

@@ -1011,6 +1011,8 @@ class ProposalPreviewBody(BaseModel):
 
 class ProposalStatusBody(BaseModel):
     status: Literal["applied", "dismissed", "adjusted"]
+    # the date picked on a card that needed one, kept with it so the applied card still shows it after a reload
+    picked_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
 
 @app.post("/api/advisor/proposals/preview")
@@ -1023,7 +1025,7 @@ def advisor_proposal_preview(body: ProposalPreviewBody, user: str = Depends(auth
 def advisor_proposal_status(body: ProposalStatusBody, conversation_id: str = CONVERSATION_ID,
                             proposal_id: str = PathParam(pattern=r"^[0-9a-f]{12}$"), user: str = Depends(auth.require_user)):
     try:
-        advisor.set_proposal_status(conversation_id, proposal_id, body.status)
+        advisor.set_proposal_status(conversation_id, proposal_id, body.status, body.picked_date)
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from None
     except advisor.ProposalDone as exc:

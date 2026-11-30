@@ -148,7 +148,9 @@ class NotesTests(unittest.TestCase):
         prefs = normalize_preferences({"notes": "I invest for retirement."})
         _, cards, _ = proposals.parse(block({"type": "preferences.update", "changes": {"notes_add": "No tobacco."}, "reason": "x"}),
                                       state(preferences=prefs))
-        self.assertEqual(cards[0]["payload"], {"changes": {"notes": "I invest for retirement. No tobacco."}})
+        # the card keeps the notes it was made against; what is saved is built from today's notes
+        self.assertEqual(cards[0]["payload"], {"changes": {"notes_add": "No tobacco.", "notes_was": "I invest for retirement."}})
+        self.assertEqual(cards[0]["apply"], {"preferences": {"notes": "I invest for retirement. No tobacco."}})
         self.assertEqual(cards[0]["changes"], [{"label": "Add to your notes", "before": None, "after": "No tobacco."}])
         for changes in ({"notes": "Short."}, {"notes": ""}, {"notes_add": "n" * 301}):
             with self.subTest(changes=str(changes)[:30]):
@@ -158,9 +160,18 @@ class NotesTests(unittest.TestCase):
                 self.assertEqual(len(notes), 1)
 
     def test_a_stored_notes_card_goes_stale_when_the_notes_change(self):
-        payload = {"changes": {"notes": "I invest for retirement. No tobacco."}}
-        later = state(preferences=normalize_preferences({"notes": "I invest for my kids."}))
-        self.assertFalse(proposals.preview("preferences.update", payload, later)["ok"])
+        payload = {"changes": {"notes_add": "No tobacco.", "notes_was": "I invest for retirement."}}
+        now = state(preferences=normalize_preferences({"notes": "I invest for retirement."}))
+        self.assertEqual(proposals.preview("preferences.update", payload, now)["apply"],
+                         {"preferences": {"notes": "I invest for retirement. No tobacco."}})
+        # applied already, rewritten, or cleared by the user since: the card adds nothing, and never restores old text
+        for notes in ("I invest for retirement. No tobacco.", "I invest for my kids.", ""):
+            with self.subTest(notes=notes):
+                later = state(preferences=normalize_preferences({"notes": notes}))
+                self.assertIn("notes changed since", proposals.preview("preferences.update", payload, later)["reason"])
+        # a card stored before this change held the whole new text: refused, so it can't bring back cut text
+        old = proposals.preview("preferences.update", {"changes": {"notes": "I invest for retirement. No tobacco."}}, now)
+        self.assertIn("older version", old["reason"])
 
 
 class PreviewTests(unittest.TestCase):
