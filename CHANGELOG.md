@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.2.0
 - AI analyst: it also sees the Risk page's figures (concentration, exposure, last-year volatility, drawdown, worst day and month, beta, each holding's share of the risk) at both detail levels, and, at full detail only, the money-weighted return (XIRR) of each holding and of the portfolio. Not at relative detail: its per-year rate next to the P/L % would give away when a holding was bought.
 - AI change cards: a notes card can no longer bring back text you cut from your notes, and a card applied with a date you picked still shows that date after a reload.
 - Units and cost come only from buys and sells, by hand or through the AI analyst. The edit form no longer has Quantity and Average cost, and the holdings CSV no longer takes `quantity` or `avg_cost` (a file with them is refused; units come from the transactions CSV). A holding that still has units without a transaction is listed on the Holdings page once: pick the date you bought it and it becomes one buy.
