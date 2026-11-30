@@ -365,10 +365,10 @@ def delete_instrument(instrument_id: str) -> None:
         conn.execute("DELETE FROM instruments WHERE instrument_id = ?", (instrument_id,))
 
 
-def save_prices(instrument_id: str, prices: pd.DataFrame, source: str, replace_except: str | None = None) -> int:
-    """Upsert daily closes. With replace_except, the rows between the first and last date given are replaced
-    as a whole (same transaction), except those whose source is replace_except: a full download is then the
-    truth for its range, and no close from another listing or an older adjustment survives inside it."""
+def save_prices(instrument_id: str, prices: pd.DataFrame, source: str, replace_range: bool = False) -> int:
+    """Upsert daily closes. With replace_range, every row between the first and last date given is replaced
+    (same transaction), whatever its source: a Yahoo download is then the truth for its range, and no close from
+    another listing, an older adjustment or an import (a weekend close between adjusted ones) survives inside it."""
     if prices.empty:
         return 0
     records = []
@@ -382,9 +382,9 @@ def save_prices(instrument_id: str, prices: pd.DataFrame, source: str, replace_e
             currency = None
         records.append((instrument_id, dt, close, currency, source))
     with connect() as conn:
-        if replace_except is not None and records:
-            conn.execute("DELETE FROM prices WHERE instrument_id = ? AND date BETWEEN ? AND ? AND source IS NOT ?",
-                         (instrument_id, min(r[1] for r in records), max(r[1] for r in records), replace_except))
+        if replace_range and records:
+            conn.execute("DELETE FROM prices WHERE instrument_id = ? AND date BETWEEN ? AND ?",
+                         (instrument_id, min(r[1] for r in records), max(r[1] for r in records)))
         conn.executemany(
             """
             INSERT INTO prices(instrument_id, date, close, currency, source)

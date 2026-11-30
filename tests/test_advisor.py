@@ -388,23 +388,26 @@ class ContextPrivacyTests(TempDb):
         for shown in ("777", "1234567", "2025-03-03", '"platform": "Revolut"'):
             self.assertIn(shown, full)
 
-    def test_return_and_risk_at_both_levels_dates_only_at_full(self):
-        # owner decision 2026-11-30: XIRR and the risk figures at both levels; the return's period (its first
-        # cash flow is a purchase date) only at full detail
+    def test_risk_at_both_levels_return_at_full_only(self):
+        # owner decisions 2026-11-30: the risk figures at both levels; XIRR at full detail only, because its
+        # per-year rate next to the P/L % gives away a single buy's date to the day
         db.upsert_instrument({"instrument_id": "DEMO", "name": "Demo ETF", "asset_type": "etf", "currency": "EUR"})
         snap = self.snapshot()
         mwr = {"rate": 0.1234, "annualised": True, "ongoing": True, "since": "2024-02-29", "until": "2026-11-24"}
         snap["rows"][0]["mwr"] = mwr
         snap["totals"]["mwr"] = mwr
         rel = advisor.build_context(snap, "relative")
-        self.assertEqual(rel["portfolio"]["holdings"][0]["return_mwr"], {"rate": 0.1234, "annualised": True, "ongoing": True})
-        self.assertEqual(rel["portfolio"]["totals"]["return_mwr"]["rate"], 0.1234)
-        self.assertNotIn("2024-02-29", advisor.render_context(rel))
+        self.assertNotIn("return_mwr", rel["portfolio"]["holdings"][0])
+        self.assertNotIn("return_mwr", rel["portfolio"]["totals"])
+        text = advisor.render_context(rel)
+        for secret in ("2024-02-29", "0.1234"):
+            self.assertNotIn(secret, text)
         risk_block = rel["portfolio"]["risk"]
         self.assertEqual(risk_block["concentration"]["largest"]["weight"], 1.0)
         self.assertIn("error", risk_block["last_year"])  # no stored prices here: said, never guessed
         full = advisor.build_context(snap, "full")
         self.assertEqual(full["portfolio"]["holdings"][0]["return_mwr"]["since"], "2024-02-29")
+        self.assertEqual(full["portfolio"]["totals"]["return_mwr"]["rate"], 0.1234)
         with mock.patch("analyzer.risk.history", side_effect=RuntimeError("boom")):
             broken = advisor.build_context(snap, "relative")  # a failing risk figure never costs the answer
         self.assertEqual(broken["portfolio"]["risk"]["last_year"], {"error": "The risk figures could not be computed right now."})

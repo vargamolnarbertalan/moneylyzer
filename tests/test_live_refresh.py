@@ -202,18 +202,25 @@ class DailyHistoryTests(unittest.TestCase):
         with mock.patch.object(live, "newest_yahoo", return_value="2026-01-02"):
             self.assertEqual(self.run_daily(hub, 1.0), ["5y"])  # one month would leave a hole behind
 
-    def test_yahoo_wins_on_its_dates_imports_fill_the_rest(self):
-        # owner decision 2026-11-30: an imported close on another scale between Yahoo's adjusted ones is a fake jump
+    def test_yahoo_wins_over_its_range_imports_fill_the_rest(self):
+        # owner decision 2026-11-30: an imported close on another scale between Yahoo's adjusted ones is a fake jump,
+        # even on a day Yahoo has no close for (a weekend); older imported closes fill the history before it
         mine = self.days[-10]
         weekend = (mine + pd.Timedelta(days=(5 - mine.weekday()) % 7 or 7)).date().isoformat()  # a Saturday: no Yahoo close
-        db.save_prices("N", pd.DataFrame({"date": [mine, weekend], "close": [77.7, 77.7], "currency": "USD"}), live.IMPORTED)
-        hub = live.LiveHub()
-        hub._daily_full.add("N")
-        self.assertEqual(self.run_daily(hub, 1.0), ["1mo"])  # an imported close is no sign of a re-adjustment
+        older = (self.days[0] - pd.Timedelta(days=3)).date().isoformat()  # before every Yahoo close here
+        db.save_prices("N", pd.DataFrame({"date": [mine, weekend, older], "close": [77.7] * 3, "currency": "USD"}), live.IMPORTED)
+        self.run_daily(live.LiveHub(), 1.0)  # a full download (the first of the run) over the stored range
         prices = db.get_prices("N").set_index("date")
         self.assertEqual((prices.loc[mine.date().isoformat(), "close"], prices.loc[mine.date().isoformat(), "source"]),
                          (1000.0, live.YAHOO))
-        self.assertEqual((prices.loc[weekend, "close"], prices.loc[weekend, "source"]), (77.7, live.IMPORTED))
+        self.assertNotIn(weekend, prices.index)
+        self.assertEqual(prices.loc[older, "source"], live.IMPORTED)
+
+    def test_a_holding_priced_by_csv_gets_yahoos_whole_history_once_it_has_a_ticker(self):
+        db.delete_instrument("N")
+        db.upsert_instrument({"instrument_id": "N", "name": "N", "asset_type": "stock", "currency": "USD", "market_symbol": "NVDA"})
+        db.save_prices("N", pd.DataFrame({"date": self.days[-40:], "close": 5.0, "currency": "USD"}), live.IMPORTED)
+        self.assertEqual(live.full_period("N"), ("5y", None))  # nothing cut: no Yahoo close stored yet
 
     def test_a_full_download_reaches_back_to_the_oldest_imported_close(self):
         old = (self.days[0] - pd.DateOffset(years=7)).date().isoformat()  # imported, older than any Yahoo close

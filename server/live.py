@@ -52,9 +52,10 @@ BENCH_BACKFILL_DAYS = 1132  # a stored benchmark starting later than ~3.1 years 
 READJUST_TOLERANCE = 0.001  # a stored past close differing more than 0.1% from Yahoo's: history re-adjusted
 MONTH_COVERS = pd.Timedelta(days=20)  # a one-month download only closes a gap shorter than this; older: in full
 YAHOO = "Yahoo Finance via yfinance"
-# Closes the owner imported. Yahoo wins on the dates it covers (owner decision 2026-11-30): its closes are
+# Closes the owner imported. Yahoo wins over the range it covers (owner decision 2026-11-30): its closes are
 # adjusted for splits and dividends, and an imported close on another scale between them shows a fake jump (a
-# -90% day). Imported closes fill only the dates Yahoo has none for (older history, a fund it doesn't list).
+# -90% day). Imported closes fill only what lies outside Yahoo's range (older history; a holding without a
+# Yahoo ticker keeps all of its own).
 IMPORTED = "CSV import"
 
 
@@ -73,7 +74,9 @@ def full_period(instrument_id: str) -> tuple[str, str | None]:
         return "5y", None
     oldest = pd.Timestamp(stored["date"].min()).date().isoformat()
     years = (pd.Timestamp.today() - pd.Timestamp(oldest)).days / 365.25
-    return ("5y" if years <= 5.05 else "10y" if years <= 10.05 else "max"), oldest
+    period = "5y" if years <= 4.95 else "10y" if years <= 9.95 else "max"  # a margin: "5y" may start a few days short
+    # cut only once Yahoo closes are stored: a holding priced by CSV until it got a ticker gets Yahoo's whole period
+    return period, (oldest if (stored["source"] != IMPORTED).any() else None)
 
 
 def newest_yahoo(instrument_id: str) -> str | None:
@@ -346,7 +349,7 @@ class LiveHub:
                 # a full download replaces every Yahoo close in its range (another listing's, an older
                 # adjustment's); on the dates it has, Yahoo's close also replaces an imported one (see IMPORTED),
                 # and imported closes on the other dates stay
-                db.save_prices(ident, frame, YAHOO, replace_except=IMPORTED if full else None)
+                db.save_prices(ident, frame, YAHOO, replace_range=True)
                 self._daily_done[key] = today
                 if full:
                     self._daily_full.add(ident)
