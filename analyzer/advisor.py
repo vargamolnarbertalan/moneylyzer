@@ -1,10 +1,12 @@
 """The advisor layer: providers, persona settings, and the context pack sent with each question.
 
 Privacy: the context is built per provider data level.
-- "relative" (default): names, tickers, types, currencies, weights, % changes, indicators, and whether a
-  holding is closed (everything sold).
+- "relative" (default): names, tickers, types, currencies, weights, % changes, indicators, the money-weighted
+  return (XIRR, without its dates) and the risk figures (concentration, exposure, volatility, drawdown, beta,
+  risk shares: percentages and ratios), and whether a holding is closed (everything sold).
 - "full": additionally amounts in the reporting currency, quantities, average costs, realized P/L, transactions
-  (buys and sells, under "purchases") with dates and platforms, holding notes and data checks.
+  (buys and sells, under "purchases") with dates and platforms, the return's period (its first and last cash
+  flow dates), holding notes and data checks.
 """
 from __future__ import annotations
 
@@ -21,7 +23,7 @@ from datetime import datetime, timezone
 
 import pandas as pd
 
-from analyzer import attachments, db, proposals, research, secrets_store, symbols
+from analyzer import attachments, db, proposals, research, risk, secrets_store, symbols
 from analyzer.engine import analyze_history
 from analyzer.llm import Provider, applied_effort, complete, takes_effort, validate
 from analyzer.persona import DEFAULT_PERSONA, compose_system_prompt, normalize_preferences, normalize_rules
@@ -359,6 +361,60 @@ def _r(x, nd=4):
     return x
 
 
+RISK_DAYS = 365  # the window of the risk figures the analyst gets (the Risk page's 1Y)
+
+
+def _rounded(x):
+    """Every float in a nested structure rounded (as _r), for the context block."""
+    if isinstance(x, dict):
+        return {k: _rounded(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_rounded(v) for v in x]
+    return _r(x)
+
+
+def _mwr(mwr: dict | None, level: str) -> dict | None:
+    """The money-weighted return (XIRR) as the analyst gets it: the rate, and whether it is per year (false: the
+    period's return, under about a year of money invested). Its period starts at the first purchase, a date only
+    full detail shares."""
+    if not mwr:
+        return None
+    keys = ("rate", "annualised", "ongoing", "since", "until") if level == "full" else ("rate", "annualised", "ongoing")
+    return {k: _r(mwr.get(k)) for k in keys if k in mwr}
+
+
+def _risk(snapshot: dict) -> dict:
+    """The Risk page's figures for today's mix (percentages and ratios, the same at both detail levels): how
+    concentrated it is, its exposure by asset type (by currency: "currency_exposure"), and over the last year
+    its volatility, deepest drawdown, worst day and month, beta against MSCI World and each holding's share of
+    the risk. Never fails the answer: a figure that can't be computed says so."""
+    rows = snapshot.get("rows", [])
+    failed = "The risk figures could not be computed right now."
+    try:
+        out: dict = {"concentration": risk.concentration(rows), "type_exposure": risk.exposure(rows)["type"],
+                     "unvalued": risk.unvalued(rows)}
+    except Exception as exc:
+        log.warning("risk mix for the AI analyst failed: %s", type(exc).__name__)
+        out = {"error": failed}
+    try:
+        h = risk.history(rows, snapshot.get("base_currency", "HUF"), RISK_DAYS)
+    except Exception as exc:
+        log.warning("risk history for the AI analyst failed: %s", type(exc).__name__)
+        h = {"error": failed}
+    if "error" in h:
+        out["last_year"] = {"error": h["error"]}
+    else:
+        out["last_year"] = {
+            "from": h["from"], "to": h["to"], "observations": h["observations"], "covered_weight": h["covered_weight"],
+            "excluded": h["excluded"], "volatility": h["volatility"], "max_drawdown": h["max_drawdown"],
+            "worst_day": h["worst_day"], "worst_month": h["worst_month"], "beta": h.get("beta"),
+            "beta_note": h.get("beta_note"),
+            "holdings": [{k: x.get(k) for k in ("id", "name", "volatility", "max_drawdown", "risk_share")}
+                         for x in h["holdings"]],
+        }
+    return _rounded(out)
+
+
 def build_context(snapshot: dict, level: str, instrument_id: str | None = None) -> dict:
     rows = snapshot.get("rows", [])
     keys = FULL_ROW_KEYS if level == "full" else RELATIVE_ROW_KEYS
@@ -369,6 +425,8 @@ def build_context(snapshot: dict, level: str, instrument_id: str | None = None) 
         inst = instruments.get(str(r["id"]), {})
         item["price_divisor"] = _r(float(inst.get("price_divisor") or 1))
         item["closed"] = bool(r.get("closed"))  # everything sold: no weight, no value; says nothing about amounts
+        if r.get("mwr"):
+            item["return_mwr"] = _mwr(r["mwr"], level)
         if level == "full":
             notes = _text_or_none(inst.get("notes"))
             if notes:
@@ -400,8 +458,10 @@ def build_context(snapshot: dict, level: str, instrument_id: str | None = None) 
         "as_of": snapshot.get("updated_at"),
         "portfolio": {
             "holdings": holdings,
-            "totals": ({k: _r(totals.get(k)) for k in ("value_base", "pnl_base", "pnl_pct", "today_base", "today_pct", "realized_base")}
-                       if level == "full" else {k: _r(totals.get(k)) for k in ("pnl_pct", "today_pct")}),
+            "totals": {**({k: _r(totals.get(k)) for k in ("value_base", "pnl_base", "pnl_pct", "today_base", "today_pct", "realized_base")}
+                          if level == "full" else {k: _r(totals.get(k)) for k in ("pnl_pct", "today_pct")}),
+                       "return_mwr": _mwr(totals.get("mwr"), level)},
+            "risk": _risk(snapshot),
             "currency_exposure": {k: round(v, 4) for k, v in exposure.items()},
             "reporting_currency": snapshot.get("base_currency"),
             "fx_to_reporting_currency": snapshot.get("fx"),

@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- AI analyst: it also sees the money-weighted return (XIRR) of each holding and of the portfolio, and the Risk page's figures (concentration, exposure, last-year volatility, drawdown, worst day and month, beta, each holding's share of the risk), at both detail levels. The return's start and end dates (the first is a purchase date) stay at full detail.
+- AI change cards: a notes card can no longer bring back text you cut from your notes, and a card applied with a date you picked still shows that date after a reload.
 - Units and cost come only from buys and sells, by hand or through the AI analyst. The edit form no longer has Quantity and Average cost, and the holdings CSV no longer takes `quantity` or `avg_cost` (a file with them is refused; units come from the transactions CSV). A holding that still has units without a transaction is listed on the Holdings page once: pick the date you bought it and it becomes one buy.
 - AI analyst: "add a holding" comes with its first buy (units, price, amount paid, platform, date), saved together in one step. When the screenshot doesn't show the full date (Revolut shows "január 2." without a year), the card shows a date field and waits for it; Apply all leaves such cards until a date is picked.
 - Sell transactions: purchases became transactions, each a buy or a sell. Sales use up the oldest buys first (FIFO), so quantity, average cost and cost base follow the units still held, and every sale gets a realized P/L (proceeds minus the cost of the units it used up, each at its own day's exchange rate).

@@ -357,4 +357,8 @@ def compose_system_prompt(persona: str | None, prefs: dict | None, data_level: s
         "# This session",
         f"- {sharing}",
         f"- {research}",
+        "- In the data: \"return_mwr\" is a money-weighted return (XIRR) of a holding or, under totals, of the "
+        "portfolio; \"annualised\": false means the return over the whole period, not per year. \"risk\" holds the "
+        "Risk page's figures for today's mix: concentration, exposure, and over the last year volatility, deepest "
+        "drawdown, worst day and month, beta against MSCI World and each holding's share of the risk.",
     ])
