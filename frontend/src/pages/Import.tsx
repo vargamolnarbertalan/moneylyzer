@@ -110,38 +110,41 @@ export function ImportPage() {
   return (
     <div className="stack">
       <p className="sub" style={{ maxWidth: "70ch" }}>
-        Import in this order: holdings first, then purchases and price history, which refer to holdings by <code>instrument_id</code>.
+        Import in this order: holdings first, then transactions and price history, which refer to holdings by <code>instrument_id</code>.
       </p>
       <div className="cards-auto">
         <ImportCard<{ imported: number }>
           step={1}
           title="Holdings CSV"
-          blurb="Adds new holdings and updates existing ones with the same instrument_id."
+          blurb="What each holding is: adds new ones and updates existing ones with the same instrument_id. Units and cost come from the transactions CSV, never from this file."
           endpoint="/api/import/holdings"
           template="/api/templates/holdings.csv"
-          header="instrument_id,name,asset_type,quantity,avg_cost,currency,market_symbol,price_divisor,notes"
+          header="instrument_id,name,asset_type,currency,market_symbol,price_divisor,notes"
           describe={(r) => `Imported ${plural(r.imported, "holding", "holdings")}.`}
         />
         <ImportCard<{ added: number; skipped_duplicates: number }>
           step={2}
-          title="Purchases CSV"
-          blurb="One row per buy: date, units and price in the holding's currency, optionally what you paid in total (fees included) and the currency you paid in."
+          title="Transactions CSV"
+          blurb="One row per buy or sell: date, units and price in the holding's currency, optionally side (buy or sell; empty means buy), what you paid or received in total (fees included) and the currency it was in. A sale larger than the units held then is refused."
           endpoint="/api/import/lots"
           template="/api/templates/lots.csv"
-          header="instrument_id,buy_date,quantity,unit_price,paid_amount,paid_currency,platform,notes"
+          header="instrument_id,buy_date,side,quantity,unit_price,paid_amount,paid_currency,platform,notes"
           describe={(r) =>
-            `Added ${plural(r.added, "purchase", "purchases")}` +
+            `Added ${plural(r.added, "transaction", "transactions")}` +
             (r.skipped_duplicates > 0 ? `, skipped ${plural(r.skipped_duplicates, "duplicate", "duplicates")}.` : ".")
           }
         />
-        <ImportCard<{ imported: number }>
+        <ImportCard<{ imported: number; kept_yahoo?: number }>
           step={3}
           title="Price history CSV"
-          blurb="Daily closing prices for holdings that cannot be fetched automatically."
+          blurb="Daily closing prices for holdings that cannot be fetched automatically, or for dates before Yahoo's history. On a date Yahoo Finance has a close for, Yahoo's is kept (it is adjusted for splits and dividends)."
           endpoint="/api/import/prices"
           template="/api/templates/prices.csv"
           header="instrument_id,date,close,currency"
-          describe={(r) => `Imported ${plural(r.imported, "price", "prices")}.`}
+          describe={(r) =>
+            `Imported ${plural(r.imported, "price", "prices")}` +
+            (r.kept_yahoo ? `; kept Yahoo's close on ${plural(r.kept_yahoo, "date", "dates")} it already covers.` : ".")
+          }
         />
       </div>
     </div>

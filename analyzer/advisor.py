@@ -1,27 +1,42 @@
 """The advisor layer: providers, persona settings, and the context pack sent with each question.
 
 Privacy: the context is built per provider data level.
-- "relative" (default): names, tickers, types, currencies, weights, % changes, indicators.
-- "full": additionally amounts in the reporting currency, quantities, average costs, purchase lots with dates
-  and platforms, holding notes and data checks.
+- "relative" (default): names, tickers, types, currencies, weights, % changes, indicators, the risk figures
+  (concentration, exposure, volatility, drawdown, beta, risk shares: percentages and ratios), and whether a
+  holding is closed (everything sold). Never the money-weighted return: its per-year rate next to the P/L %
+  gives away when a holding was bought.
+- "full": additionally amounts in the reporting currency, quantities, average costs, realized P/L, transactions
+  (buys and sells, under "purchases") with dates and platforms, the money-weighted return (XIRR) with its
+  period, holding notes and data checks.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
+import logging
 import math
+import re
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from datetime import datetime, timezone
 
 import pandas as pd
 
-from analyzer import db, research, secrets_store
+from analyzer import attachments, db, proposals, research, risk, secrets_store, symbols
 from analyzer.engine import analyze_history
-from analyzer.llm import Provider, complete, validate
+from analyzer.llm import Provider, applied_effort, complete, takes_effort, validate
 from analyzer.persona import DEFAULT_PERSONA, compose_system_prompt, normalize_preferences, normalize_rules
 
 BUILTIN_ID = "claude-login"
 MAX_HISTORY_TURNS = 12
 MAX_QUESTION_CHARS = 8000
+CONVERSATION_KEEP_DAYS = 90
+MAX_CONVERSATIONS = 100
+MAX_SAVED_MESSAGES = 200
+CONVERSATION_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,40}")
+log = logging.getLogger("lia")
 
 
 def init_tables() -> None:
@@ -44,16 +59,34 @@ def init_tables() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            -- Saved AI analyst conversations: the questions and answers (with model, effort, sources and the
+            -- "what was shared" summary), never the portfolio context sent with them. Deleted after
+            -- CONVERSATION_KEEP_DAYS without a new answer; at most MAX_CONVERSATIONS are kept.
+            CREATE TABLE IF NOT EXISTS ai_conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                provider_id TEXT,
+                model TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                messages TEXT NOT NULL DEFAULT '[]'
+            );
             """
         )
         # The subscription login is the first-class route and always exists.
         conn.execute(
-            "INSERT OR IGNORE INTO ai_providers(id, name, kind, model, web_research, is_default) "
-            "VALUES (?, 'Claude (subscription login)', 'claude_code', 'opus', 1, 1)",
+            "INSERT OR IGNORE INTO ai_providers(id, name, kind, model, web_research, effort, is_default) "
+            "VALUES (?, 'Claude (subscription login)', 'claude_code', 'opus', 1, 'default', 1)",
             (BUILTIN_ID,),
         )
+        # Before effort reached Claude Code, Claude login rows stored "high" that was never applied: answers ran
+        # at the model's default. Once, make that explicit, so they keep running as they did.
+        if conn.execute("SELECT 1 FROM ai_settings WHERE key = 'claude_login_effort_default'").fetchone() is None:
+            conn.execute("UPDATE ai_providers SET effort = 'default' WHERE kind = 'claude_code'")
+            conn.execute("INSERT INTO ai_settings(key, value) VALUES ('claude_login_effort_default', '1')")
         if conn.execute("SELECT count(*) FROM ai_providers WHERE is_default = 1").fetchone()[0] == 0:
             conn.execute("UPDATE ai_providers SET is_default = 1 WHERE id = ?", (BUILTIN_ID,))
+    purge_conversations()  # at every start: retention holds even if the AI analyst is never opened
 
 
 # ---------------------------------------------------------------- providers
@@ -73,6 +106,7 @@ def list_providers() -> list[dict]:
             "data_level": p.data_level, "web_research": p.web_research, "effort": p.effort,
             "is_default": bool(r["is_default"]), "builtin": p.id == BUILTIN_ID, "local": p.is_local,
             "key_hint": secrets_store.hint(p.secret_name), "can_browse": p.can_browse,
+            "takes_effort": takes_effort(p),
         })
     return out
 
@@ -122,8 +156,8 @@ def delete_provider(provider_id: str) -> None:
 
 
 def set_data_level(provider_id: str, level: str) -> None:
-    """What a model may see: 'relative' (weights, % changes) or 'full' (also amounts, quantities, costs, dates,
-    platforms and holding notes)."""
+    """What a model may see: 'relative' (weights, % changes, whether a holding is sold out) or 'full' (also
+    amounts, quantities, costs, dates, platforms and holding notes)."""
     if level not in ("relative", "full"):
         raise ValueError("data_level must be relative or full")
     with db.connect() as conn:
@@ -146,6 +180,124 @@ def get_settings() -> dict:
     rules = normalize_rules(json.loads(rows.get("rules") or "[]"))
     return {"persona": persona, "is_default_persona": persona.strip() == DEFAULT_PERSONA.strip(),
             "default_persona": DEFAULT_PERSONA, "preferences": prefs, "rules": rules}
+
+
+def _num_or(value, default=None):
+    return default if value is None or (isinstance(value, float) and math.isnan(value)) else float(value)
+
+
+def _holdings_state() -> dict:
+    """Every holding with its transactions and the units it holds now (as proposals.py reads them)."""
+    lots = db.get_lots()
+    by_id: dict[str, list[dict]] = {}
+    for lot in lots.to_dict("records"):
+        by_id.setdefault(lot["instrument_id"], []).append(
+            {"lot_id": int(lot["lot_id"]), "date": str(lot["buy_date"]), "side": lot.get("side") or "buy",
+             "quantity": float(lot["quantity"]), "unit_price": _num_or(lot["unit_price"], 0.0)})
+    out, closes = {}, db.latest_closes()
+    for r in db.get_instruments().to_dict("records"):
+        entries = by_id.get(r["instrument_id"], [])
+        record = _num_or(r.get("quantity"), 0.0)
+        units = sum(e["quantity"] if e["side"] == "buy" else -e["quantity"] for e in entries) if entries else record
+        out[r["instrument_id"]] = {
+            "name": r["name"], "type": r["asset_type"], "currency": r["currency"],
+            "symbol": _text_or_none(r.get("market_symbol")) or "", "quantity": record,
+            "avg_cost": _num_or(r.get("avg_cost")), "notes": _text_or_none(r.get("notes")) or "",
+            "price_divisor": _num_or(r.get("price_divisor"), 1.0), "units": units, "lots": entries,
+            "last_price": closes.get(r["instrument_id"])}  # as quoted: the far-off-cost check of update/purchase cards
+    return out
+
+
+QUOTE_CACHE_SECONDS = 300.0  # a symbol's quote, once found, serves the answer's cards and their Apply presses
+_quote_cache: dict[str, tuple[float, dict]] = {}
+_quote_cache_lock = threading.Lock()
+
+
+def _cached_quote(symbol: str) -> dict:
+    """symbols.quote_symbol, remembered for QUOTE_CACHE_SECONDS when it finds a price (never a refusal: the symbol
+    may be fine a moment later). Apply all over an import re-checks every card; without this each would ask the
+    price source again, one after another."""
+    key = symbol.upper()
+    with _quote_cache_lock:
+        hit = _quote_cache.get(key)
+        if hit and time.monotonic() - hit[0] < QUOTE_CACHE_SECONDS:
+            return hit[1]
+    quote = symbols.quote_symbol(symbol)
+    with _quote_cache_lock:
+        _quote_cache[key] = (time.monotonic(), quote)
+    return quote
+
+
+def proposal_state(settings: dict | None = None) -> dict:
+    """What change cards are checked against: the settings, holdings and transactions they may change, as they
+    are now, and a symbol check for new holdings (network; one verdict per symbol for this state). Once
+    `state["frozen"]` is set (after _prefetch_quotes), a symbol not checked yet gets "couldn't be checked" without
+    a network call, so nothing in an answer's card check waits on the network beyond the prefetch's limit."""
+    settings = settings or get_settings()
+    quotes: dict[str, dict | Exception] = {}
+    state: dict = {"rules": settings["rules"], "preferences": settings["preferences"], "base_currency": db.base_currency(),
+                   "holdings": _holdings_state(), "quotes": quotes, "frozen": False}
+
+    def quote(symbol: str) -> dict:
+        key = symbol.strip().upper()
+        if key not in quotes:
+            if state["frozen"]:
+                hit = symbols.SymbolError("The symbol wasn't checked in time.", 503)
+            else:
+                try:
+                    hit = _cached_quote(symbol)
+                except symbols.SymbolError as exc:
+                    hit = exc
+                except Exception as exc:  # unexpected trouble: refused as "couldn't be checked", never fails the answer
+                    hit = symbols.SymbolError(str(exc), 503)
+            # setdefault: a quote that came back after _prefetch_quotes gave up on it doesn't replace that verdict,
+            # so every card of one answer sees the same answer for a symbol
+            quotes.setdefault(key, hit)
+        hit = quotes[key]
+        if isinstance(hit, Exception):
+            raise hit
+        return hit
+
+    state["quote"] = quote
+    return state
+
+
+PREFETCH_SECONDS = 20.0  # an import's symbol checks, all together; the answer waits no longer than this for them
+
+
+def _prefetch_quotes(text: str, state: dict, limit: int) -> None:
+    """Check the symbols of proposed new holdings side by side (an import may name 20), not one after another, and
+    only those of the blocks parse() will read (the first `limit`), cleaned as the cards clean them. Symbols still
+    unanswered after PREFETCH_SECONDS are remembered as "couldn't be checked right now", and the state is frozen:
+    the card check then asks nothing more of the network."""
+    try:
+        wanted = proposals.symbols_to_check(text, state, limit)  # the cards' own in-order check, quotes stood in
+    except Exception:
+        wanted = []
+    try:
+        if not wanted:
+            return
+
+        def one(symbol: str) -> None:
+            try:
+                state["quote"](symbol)
+            except Exception:
+                pass  # remembered as refused; the card check reports it
+
+        pool = ThreadPoolExecutor(max_workers=min(8, len(wanted)))  # no `with`: its exit would wait for every check
+        try:
+            futures = [pool.submit(one, s) for s in wanted]
+            wait_futures(futures, timeout=PREFETCH_SECONDS)
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        for symbol in wanted:
+            state["quotes"].setdefault(symbol.upper(), symbols.SymbolError("The price source didn't answer in time.", 503))
+    finally:
+        state["frozen"] = True
+
+
+class ProposalDone(ValueError):
+    """The card was already applied: a later Dismiss or Adjust (another tab) must not hide that."""
 
 
 class LevelChanged(Exception):
@@ -194,7 +346,8 @@ def save_settings(persona: str | None, preferences: dict | None, rules: list[str
 
 # ---------------------------------------------------------------- context
 RELATIVE_ROW_KEYS = ("id", "name", "type", "currency", "symbol", "weight", "pnl_pct", "today_pct", "price_source", "as_of")
-FULL_ROW_KEYS = RELATIVE_ROW_KEYS + ("quantity", "price", "avg_cost", "value_base", "cost_base", "pnl_base", "today_base")
+FULL_ROW_KEYS = RELATIVE_ROW_KEYS + ("quantity", "price", "avg_cost", "value_base", "cost_base", "pnl_base", "today_base",
+                                     "realized_base")
 
 
 def _text_or_none(value) -> str | None:
@@ -209,6 +362,60 @@ def _r(x, nd=4):
     return x
 
 
+RISK_DAYS = 365  # the window of the risk figures the analyst gets (the Risk page's 1Y)
+
+
+def _rounded(x):
+    """Every float in a nested structure rounded (as _r), for the context block."""
+    if isinstance(x, dict):
+        return {k: _rounded(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_rounded(v) for v in x]
+    return _r(x)
+
+
+def _mwr(mwr: dict | None, level: str) -> dict | None:
+    """The money-weighted return (XIRR) as the analyst gets it, at full detail only (owner decision 2026-11-30):
+    for a single buy, the per-year rate next to the P/L % that relative detail shares gives away the purchase
+    date to the day, so leaving out "since" alone would not keep it private. "annualised": false is the period's
+    return (under about a year of money invested)."""
+    if not mwr or level != "full":
+        return None
+    return {k: _r(mwr.get(k)) for k in ("rate", "annualised", "ongoing", "since", "until") if k in mwr}
+
+
+def _risk(snapshot: dict) -> dict:
+    """The Risk page's figures for today's mix (percentages and ratios, the same at both detail levels): how
+    concentrated it is, its exposure by asset type (by currency: "currency_exposure"), and over the last year
+    its volatility, deepest drawdown, worst day and month, beta against MSCI World and each holding's share of
+    the risk. Never fails the answer: a figure that can't be computed says so."""
+    rows = snapshot.get("rows", [])
+    failed = "The risk figures could not be computed right now."
+    try:
+        out: dict = {"concentration": risk.concentration(rows), "type_exposure": risk.exposure(rows)["type"],
+                     "unvalued": risk.unvalued(rows)}
+    except Exception as exc:
+        log.warning("risk mix for the AI analyst failed: %s", type(exc).__name__)
+        out = {"error": failed}
+    try:
+        h = risk.history(rows, snapshot.get("base_currency", "HUF"), RISK_DAYS)
+    except Exception as exc:
+        log.warning("risk history for the AI analyst failed: %s", type(exc).__name__)
+        h = {"error": failed}
+    if "error" in h:
+        out["last_year"] = {"error": h["error"]}
+    else:
+        out["last_year"] = {
+            "from": h["from"], "to": h["to"], "observations": h["observations"], "covered_weight": h["covered_weight"],
+            "excluded": h["excluded"], "volatility": h["volatility"], "max_drawdown": h["max_drawdown"],
+            "worst_day": h["worst_day"], "worst_month": h["worst_month"], "beta": h.get("beta"),
+            "beta_note": h.get("beta_note"),
+            "holdings": [{k: x.get(k) for k in ("id", "name", "volatility", "max_drawdown", "risk_share")}
+                         for x in h["holdings"]],
+        }
+    return _rounded(out)
+
+
 def build_context(snapshot: dict, level: str, instrument_id: str | None = None) -> dict:
     rows = snapshot.get("rows", [])
     keys = FULL_ROW_KEYS if level == "full" else RELATIVE_ROW_KEYS
@@ -218,6 +425,9 @@ def build_context(snapshot: dict, level: str, instrument_id: str | None = None) 
         item = {k: _r(r.get(k)) for k in keys}
         inst = instruments.get(str(r["id"]), {})
         item["price_divisor"] = _r(float(inst.get("price_divisor") or 1))
+        item["closed"] = bool(r.get("closed"))  # everything sold: no weight, no value; says nothing about amounts
+        if r.get("mwr") and level == "full":
+            item["return_mwr"] = _mwr(r["mwr"], level)
         if level == "full":
             notes = _text_or_none(inst.get("notes"))
             if notes:
@@ -233,7 +443,9 @@ def build_context(snapshot: dict, level: str, instrument_id: str | None = None) 
             series[f"{r['id']} ({r['name'][:24]})"] = s[~s.index.duplicated(keep="last")]
         if level == "full":
             lots = db.get_lots(r["id"])
-            item["purchases"] = [{"date": l["buy_date"], "quantity": _r(l["quantity"]), "unit_price": _r(l["unit_price"]),
+            # buys and sells (the key keeps its name); for a sell paid_amount is what was received
+            item["purchases"] = [{"date": l["buy_date"], "side": l["side"], "quantity": _r(l["quantity"]),
+                                  "unit_price": _r(l["unit_price"]),
                                   "paid_amount": _r(l["paid_amount"]), "paid_currency": _text_or_none(l["paid_currency"]),
                                   "platform": _text_or_none(l.get("platform"))}
                                  for l in lots.to_dict("records")]
@@ -247,8 +459,10 @@ def build_context(snapshot: dict, level: str, instrument_id: str | None = None) 
         "as_of": snapshot.get("updated_at"),
         "portfolio": {
             "holdings": holdings,
-            "totals": ({k: _r(totals.get(k)) for k in ("value_base", "pnl_base", "pnl_pct", "today_base", "today_pct")}
-                       if level == "full" else {k: _r(totals.get(k)) for k in ("pnl_pct", "today_pct")}),
+            "totals": {**({k: _r(totals.get(k)) for k in ("value_base", "pnl_base", "pnl_pct", "today_base", "today_pct", "realized_base")}
+                          if level == "full" else {k: _r(totals.get(k)) for k in ("pnl_pct", "today_pct")}),
+                       **({"return_mwr": _mwr(totals.get("mwr"), level)} if level == "full" else {})},
+            "risk": _risk(snapshot),
             "currency_exposure": {k: round(v, 4) for k, v in exposure.items()},
             "reporting_currency": snapshot.get("base_currency"),
             "fx_to_reporting_currency": snapshot.get("fx"),
@@ -276,13 +490,20 @@ def render_context(ctx: dict) -> str:
 
 
 def ask(provider_id: str | None, question: str, history: list[dict], snapshot: dict,
-        instrument_id: str | None = None, now: datetime | None = None, expected_level: str | None = None) -> dict:
+        instrument_id: str | None = None, now: datetime | None = None, expected_level: str | None = None,
+        effort: str | None = None, conversation_id: str | None = None, turn_id: str | None = None,
+        files: list[tuple[str, bytes]] | None = None) -> dict:
+    """`effort` overrides the model's saved effort for this question only (chosen in the chat; never saved).
+    With `conversation_id` the question and its answer are saved to that conversation once answered."""
     question = (question or "").strip()
     if not question:
         raise ValueError("Ask a question first.")
     if len(question) > MAX_QUESTION_CHARS:
         raise ValueError(f"Keep the question under {MAX_QUESTION_CHARS} characters.")
     provider = get_provider(provider_id)
+    if effort is not None and takes_effort(provider):  # other models take none: the choice is ignored
+        provider = dataclasses.replace(provider, effort=effort)
+        validate(provider)
     # A conversation with answers must say which level they were written at, and match the model's level
     # (a tab with older code sends none). A new conversation is never refused.
     answered = any(m.get("role") == "assistant" for m in (history or []))
@@ -294,6 +515,10 @@ def ask(provider_id: str | None, question: str, history: list[dict], snapshot: d
     shared = {"data_level": provider.data_level, "holdings": len(ctx["portfolio"]["holdings"]),
               "notes": sum(1 for h in ctx["portfolio"]["holdings"] if h.get("notes")),
               "benchmarks": len(ctx["market"]), "news_items": len(ctx["news"]), "web_research": provider.can_browse}
+    # Attached files go to this model with this question only, whatever its sharing level: attaching is the consent.
+    parts = attachments.fit_request([attachments.prepare(name, raw) for name, raw in (files or [])])
+    if parts:
+        shared["files"] = attachments.summary(parts)
     system = compose_system_prompt(settings["persona"], settings["preferences"], provider.data_level, provider.can_browse,
                                    rules=settings["rules"])
     turns = [m for m in (history or []) if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)]
@@ -302,5 +527,162 @@ def ask(provider_id: str | None, question: str, history: list[dict], snapshot: d
     # The time travels with the question, not in the system prompt, which stays a stable cacheable prefix.
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M")
     user_msg = f"Current date and time (UTC): {stamp}.\n{render_context(ctx)}\n\n<question>{focus}\n{question}\n</question>"
-    result = complete(provider, system, [*turns, {"role": "user", "content": user_msg}])
-    return {**result, "provider": {"id": provider.id, "name": provider.name, "kind": provider.kind}, "shared": shared}
+    result = complete(provider, system, [*turns, {"role": "user", "content": user_msg}], attachments=parts)
+    # Change cards the model proposed: out of the text, checked, before -> after from the current settings.
+    raw = result["text"]
+    limit = proposals.MAX_IMPORT_PROPOSALS if parts else proposals.MAX_PROPOSALS  # files: an import (a screenshot)
+    try:
+        state = proposal_state(settings)
+        _prefetch_quotes(raw, state, limit)
+        text, cards, notes = proposals.parse(raw, state, limit)
+    except Exception as exc:  # the answer was paid for: a failed card check (database, threads) costs only the cards
+        log.warning("could not check the suggested changes: %s", type(exc).__name__)
+        text, cards = proposals.extract(raw)[0], []
+        notes = ["The suggested changes couldn't be checked, so none are shown as buttons."] if proposals.extract(raw)[1] else []
+    # a link that stood only inside a removed block was never shown in the answer: it is no source either
+    sources = [s for s in result.get("sources") or [] if s.get("url", "") in text or s.get("url", "") not in raw]
+    answer = {**result, "text": text, "sources": sources, "proposals": cards, "proposal_notes": notes,
+              "provider": {"id": provider.id, "name": provider.name, "kind": provider.kind},
+              "effort": applied_effort(provider), "shared": shared}
+    if conversation_id:
+        try:
+            save_turn(conversation_id, provider.id, question, answer, instrument_id, now=now, turn_id=turn_id,
+                      files=attachments.summary(parts))
+        except Exception as exc:  # a failed save must not cost the answer
+            log.warning("could not save the AI conversation: %s", exc)
+    return answer
+
+
+# ---------------------------------------------------------------- saved conversations
+def _stamp(now: datetime | None = None) -> str:
+    return (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M:%S")  # sqlite datetime() format, UTC
+
+
+def _purge(conn, now: datetime | None = None) -> None:
+    """Expired (no answer for CONVERSATION_KEEP_DAYS) and over-the-cap conversations go."""
+    cutoff = ((now or datetime.now(timezone.utc)) - pd.Timedelta(days=CONVERSATION_KEEP_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    conn.execute("DELETE FROM ai_conversations WHERE updated_at < ?", (cutoff,))
+    conn.execute("DELETE FROM ai_conversations WHERE id NOT IN "
+                 "(SELECT id FROM ai_conversations ORDER BY updated_at DESC, created_at DESC LIMIT ?)", (MAX_CONVERSATIONS,))
+
+
+def _connect_for_deletes(conn) -> None:
+    # Freed pages are overwritten with zeros, so a deleted conversation's text is not left in the file
+    # (and so not in a later backup download, which copies the file page by page).
+    conn.execute("PRAGMA secure_delete = ON")
+
+
+def purge_conversations(now: datetime | None = None) -> None:
+    """Run at startup and before a backup, so retention holds even when nobody uses the AI analyst."""
+    with db.connect() as conn:
+        _connect_for_deletes(conn)
+        _purge(conn, now)
+
+
+def save_turn(conversation_id: str, provider_id: str, question: str, answer: dict, instrument_id: str | None = None,
+              now: datetime | None = None, turn_id: str | None = None, files: list[dict] | None = None) -> None:
+    """Append one answered question to a saved conversation (created on its first answer).
+
+    `turn_id` is the browser's id for the question: a retried question (the first answer may have been
+    saved after the browser gave up waiting) replaces its earlier answer instead of being added twice.
+    """
+    if not CONVERSATION_ID_RE.fullmatch(conversation_id or "") or (turn_id and not CONVERSATION_ID_RE.fullmatch(turn_id)):
+        raise ValueError("Bad conversation id.")
+    stamp = _stamp(now)
+    meta = {k: answer.get(k) for k in ("provider", "model", "effort", "sources", "shared", "proposals", "proposal_notes")}
+    reply = {"id": uuid.uuid4().hex[:12], "role": "assistant", "content": answer.get("text", ""), "meta": meta}
+    with db.connect() as conn:
+        _connect_for_deletes(conn)
+        conn.execute("BEGIN IMMEDIATE")  # read-append-write as one step: two tabs saving at once both keep their turn
+        _purge(conn, now)  # an expired conversation is gone before it could be continued
+        row = conn.execute("SELECT messages FROM ai_conversations WHERE id = ?", (conversation_id,)).fetchone()
+        messages = json.loads(row["messages"]) if row else []
+        asked = next((i for i, m in enumerate(messages) if turn_id and m.get("role") == "user" and m.get("turn") == turn_id), None)
+        if asked is not None:
+            if asked + 1 < len(messages) and messages[asked + 1].get("role") == "assistant":
+                messages[asked + 1] = reply
+            else:
+                messages.insert(asked + 1, reply)
+        else:
+            user = {"id": uuid.uuid4().hex[:12], "role": "user", "content": question}
+            if turn_id:
+                user["turn"] = turn_id
+            if instrument_id:
+                user["holding"] = instrument_id
+            if files:
+                user["files"] = files  # names and sizes only, never the contents
+            messages += [user, reply]
+        payload = json.dumps(messages[-MAX_SAVED_MESSAGES:])  # ASCII escapes: a lone surrogate cannot fail the save
+        conn.execute(
+            "INSERT INTO ai_conversations(id, title, provider_id, model, created_at, updated_at, messages) "
+            "VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET provider_id = excluded.provider_id, "
+            "model = excluded.model, updated_at = excluded.updated_at, messages = excluded.messages",
+            (conversation_id, " ".join(question.split())[:80], provider_id, answer.get("model"), stamp, stamp, payload))
+        _purge(conn, now)  # the cap counts this one too
+
+
+def proposal_applied(proposal_id: str) -> bool:
+    """Whether the saved card with this id (ids are random, 12 hex digits) was applied already."""
+    with db.connect() as conn:
+        rows = conn.execute("SELECT messages FROM ai_conversations WHERE messages LIKE ?", (f'%"{proposal_id}"%',)).fetchall()
+    for row in rows:
+        for m in json.loads(row["messages"]):
+            for p in ((m.get("meta") or {}).get("proposals") or []) if m.get("role") == "assistant" else []:
+                if p.get("id") == proposal_id:
+                    return p.get("status") == "applied"
+    return False
+
+
+def set_proposal_status(conversation_id: str, proposal_id: str, status: str, picked_date: str | None = None) -> None:
+    """Record what became of a change card (applied, dismissed, adjusted) in its saved answer. KeyError when
+    the conversation or the card isn't there (never saved, expired, deleted). `picked_date`: the date the user
+    picked on an applied card that needed one, shown on it from then on."""
+    if status not in proposals.STATUSES:
+        raise ValueError("Unknown status.")
+    with db.connect() as conn:
+        _connect_for_deletes(conn)  # the rewritten row's old copy is zeroed, as for every write to this table
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT messages FROM ai_conversations WHERE id = ?", (conversation_id,)).fetchone()
+        messages = json.loads(row["messages"]) if row else []
+        card = next((p for m in messages if m.get("role") == "assistant"
+                     for p in ((m.get("meta") or {}).get("proposals") or []) if p.get("id") == proposal_id), None)
+        if card is None:
+            raise KeyError("No such suggestion in this conversation.")
+        if card.get("status") == "applied" and status != "applied":
+            raise ProposalDone("This change was already applied.")
+        card["status"] = status
+        if status == "applied" and picked_date and card.get("needs_date") and not card.get("picked_date"):
+            card["picked_date"] = picked_date  # the first: a repeated "applied" doesn't change what was stored
+        conn.execute("UPDATE ai_conversations SET messages = ? WHERE id = ?", (json.dumps(messages), conversation_id))
+
+
+def list_conversations(now: datetime | None = None) -> list[dict]:
+    """Newest first, without their messages. `model` is the one that last answered there."""
+    with db.connect() as conn:
+        _connect_for_deletes(conn)
+        _purge(conn, now)
+        rows = conn.execute(
+            "SELECT c.id, c.title, c.provider_id, c.model, c.created_at, c.updated_at, "
+            "json_array_length(c.messages) AS count, p.name AS provider_name FROM ai_conversations c "
+            "LEFT JOIN ai_providers p ON p.id = c.provider_id ORDER BY c.updated_at DESC, c.created_at DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_conversation(conversation_id: str, now: datetime | None = None) -> dict:
+    with db.connect() as conn:
+        _connect_for_deletes(conn)
+        _purge(conn, now)
+        row = conn.execute("SELECT id, title, provider_id, updated_at, messages FROM ai_conversations WHERE id = ?",
+                           (conversation_id,)).fetchone()
+    if row is None:
+        raise KeyError("No such conversation (it may have been deleted).")
+    return {**dict(row), "messages": json.loads(row["messages"])}
+
+
+def delete_conversation(conversation_id: str | None = None) -> int:
+    """Delete one conversation, or all of them when no id is given. Returns how many went."""
+    with db.connect() as conn:
+        _connect_for_deletes(conn)
+        if conversation_id is None:
+            return conn.execute("DELETE FROM ai_conversations").rowcount
+        return conn.execute("DELETE FROM ai_conversations WHERE id = ?", (conversation_id,)).rowcount

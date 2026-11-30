@@ -5,6 +5,7 @@ import { Alert } from "../components/Alert";
 import { Card, CardHeader } from "../components/Card";
 import { BlockSkeleton } from "../components/Skeleton";
 import { AddHoldingWizard } from "../components/AddHoldingWizard";
+import { OldHoldings } from "../components/OldHoldings";
 import { Select } from "../components/Select";
 import { DataTable, type Column, type PhoneSortOption } from "../components/DataTable";
 import { useSortFilter } from "../useSortFilter";
@@ -17,8 +18,6 @@ interface FormState {
   instrument_id: string;
   name: string;
   asset_type: string;
-  quantity: string;
-  avg_cost: string;
   currency: string;
   market_symbol: string;
   price_divisor: string;
@@ -29,8 +28,6 @@ const EMPTY: FormState = {
   instrument_id: "",
   name: "",
   asset_type: "stock",
-  quantity: "",
-  avg_cost: "",
   currency: "",
   market_symbol: "",
   price_divisor: "1",
@@ -42,8 +39,6 @@ function toForm(i: Instrument): FormState {
     instrument_id: i.instrument_id,
     name: i.name,
     asset_type: i.asset_type,
-    quantity: String(i.quantity),
-    avg_cost: i.avg_cost === null ? "" : String(i.avg_cost),
     currency: i.currency,
     market_symbol: i.market_symbol ?? "",
     price_divisor: String(i.price_divisor),
@@ -125,7 +120,7 @@ export function HoldingsPage() {
     }
   };
 
-  // Quantity and average cost as the portfolio counts them: from the purchases when there are
+  // Quantity and average cost as the portfolio counts them: from the transactions when there are
   // any (the live snapshot), else the holding record's own figures.
   const live = useLive();
   const rowsById = useMemo(() => new Map((live.snapshot?.rows ?? []).map((r) => [r.id, r])), [live.snapshot]);
@@ -173,9 +168,7 @@ export function HoldingsPage() {
       header: "ID",
       sortKey: "id",
       cell: (i) => (
-        <Link className="id-chip" to={`/holding/${encodeURIComponent(i.instrument_id)}`} aria-label={`${i.instrument_id}: open details`}>
-          {i.instrument_id}
-        </Link>
+        <span className="id-chip">{i.instrument_id}</span>
       ),
     },
     {
@@ -183,10 +176,18 @@ export function HoldingsPage() {
       header: "Name",
       sortKey: "name",
       className: "c-name",
+      // The name is the row's one link; its overlay makes the whole row open the holding (rowHref).
+      link: true,
       cell: (i) => (
-        <Link className="name-link" to={`/holding/${encodeURIComponent(i.instrument_id)}`}>
-          {i.name}
-        </Link>
+        <>
+          <span className="name-link">{i.name}</span>
+          {/* everything bought has been sold: kept for its realized P/L, out of the portfolio's value */}
+          {rowsById.get(i.instrument_id)?.closed && (
+            <span className="badge" style={{ marginLeft: 8 }}>
+              Closed
+            </span>
+          )}
+        </>
       ),
     },
     { key: "type", header: "Type", sortKey: "type", cell: (i) => typeLabel(i.asset_type) },
@@ -194,6 +195,7 @@ export function HoldingsPage() {
     {
       key: "avg_cost",
       header: "Avg cost",
+      term: "avgCost",
       sortKey: "avg_cost",
       align: "right",
       className: "c-cost",
@@ -260,6 +262,8 @@ export function HoldingsPage() {
           />
         )}
 
+        {list.data && <OldHoldings items={list.data} onDone={list.reload} />}
+
         <Card as="section" aria-labelledby="hold-h">
           <CardHeader
             id="hold-h"
@@ -305,6 +309,7 @@ export function HoldingsPage() {
                 sf={sf}
                 columns={columns}
                 rowKey={(i) => i.instrument_id}
+                rowHref={(i) => `/holding/${encodeURIComponent(i.instrument_id)}`}
                 label="holdings"
                 variant="stack"
                 className="dt-hold"
@@ -355,6 +360,9 @@ interface HoldingFormProps {
 
 function HoldingForm({ formRef, form, setForm, onCancel, onSaved, onGone }: HoldingFormProps) {
   const uid = useId();
+  // fund:<ISIN> prices exist only for Hungarian funds: mention it to HUF users or where it is already used
+  const base = useLive().snapshot?.base_currency;
+  const fundHint = base === "HUF" || form.currency.trim().toUpperCase() === "HUF" || form.market_symbol.trim().startsWith("fund:");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const set = (k: keyof FormState) => (e: { target: { value: string } }) => setForm({ ...form, [k]: e.target.value });
@@ -364,13 +372,9 @@ function HoldingForm({ formRef, form, setForm, onCancel, onSaved, onGone }: Hold
     e.preventDefault();
     setError(null);
     const id = form.instrument_id.trim();
-    const q = parseDecimal(form.quantity);
-    const avg = parseDecimal(form.avg_cost);
     const div = parseDecimal(form.price_divisor);
     const currency = form.currency.trim().toUpperCase();
     if (!form.name.trim()) return setError("Enter a name.");
-    if (q === null || q < 0) return setError("Quantity must be a number, zero or more.");
-    if (form.avg_cost.trim() !== "" && (avg === null || avg < 0)) return setError("Average cost must be a number, or leave it empty.");
     if (!/^[A-Z]{3}$/.test(currency)) return setError("Currency is a 3-letter code such as HUF, EUR or USD.");
     if (div === null || div <= 0) return setError("Price divisor must be a number above zero (1 if unsure).");
     setBusy(true);
@@ -379,8 +383,6 @@ function HoldingForm({ formRef, form, setForm, onCancel, onSaved, onGone }: Hold
         instrument_id: id,
         name: form.name.trim(),
         asset_type: form.asset_type,
-        quantity: q,
-        avg_cost: avg,
         currency,
         market_symbol: form.market_symbol.trim() || null,
         price_divisor: div,
@@ -425,19 +427,11 @@ function HoldingForm({ formRef, form, setForm, onCancel, onSaved, onGone }: Hold
             <label htmlFor={fid("ccy")}>Currency</label>
             <input id={fid("ccy")} value={form.currency} onChange={set("currency")} maxLength={3} autoComplete="off" autoCapitalize="characters" spellCheck={false} placeholder="HUF" required />
           </div>
-          <div className="field">
-            <label htmlFor={fid("qty")}>Quantity</label>
-            <input id={fid("qty")} inputMode="decimal" value={form.quantity} onChange={set("quantity")} autoComplete="off" required />
-          </div>
-          <div className="field">
-            <label htmlFor={fid("avg")}>Average cost per unit, optional</label>
-            <input id={fid("avg")} inputMode="decimal" value={form.avg_cost} onChange={set("avg_cost")} autoComplete="off" />
-          </div>
           <div className="field wide">
             <label htmlFor={fid("sym")}>Market symbol, optional</label>
             <input id={fid("sym")} value={form.market_symbol} onChange={set("market_symbol")} autoComplete="off" spellCheck={false} aria-describedby={fid("symh")} />
             <span id={fid("symh")} className="help">
-              Yahoo ticker (e.g. VWCE.DE, GC=F) or fund:&lt;ISIN&gt; for Hungarian funds
+              {fundHint ? "Yahoo ticker (e.g. VWCE.DE, GC=F), or fund:<ISIN> for a Hungarian investment fund" : "Yahoo ticker (e.g. VWCE.DE, GC=F)"}
             </span>
           </div>
           <div className="field">

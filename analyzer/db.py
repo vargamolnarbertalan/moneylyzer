@@ -11,6 +11,8 @@ from typing import Iterable, Iterator
 
 import pandas as pd
 
+from analyzer.engine import fifo_shortfall, shortfall_message, units_text
+
 ROOT = Path(__file__).resolve().parents[1]
 # LIA_DATA_DIR lets the container keep the database on a mounted volume.
 DATA_DIR = Path(os.environ.get("LIA_DATA_DIR") or ROOT / "data")
@@ -128,10 +130,12 @@ def initialize() -> None:
 
             DROP INDEX IF EXISTS idx_prices_instrument_date;  -- duplicated the primary key
 
-            -- One row per purchase. unit_price is in the instrument's quote currency and
-            -- price convention (price_divisor applies). paid_amount/paid_currency is what was
-            -- actually paid (fees included) when known; otherwise the cost in the reporting
-            -- currency is derived from fx_usd rates on buy_date.
+            -- One row per transaction (a buy or a sell; the table keeps its old name). buy_date is the
+            -- trade date. unit_price is in the instrument's quote currency and price convention
+            -- (price_divisor applies). paid_amount/paid_currency is what was actually paid (fees
+            -- included) for a buy, or received (net of fees) for a sell, when known; otherwise the
+            -- amount in the reporting currency is derived from fx_usd rates on the trade date.
+            -- quantity stays positive: the side says which way it goes.
             CREATE TABLE IF NOT EXISTS lots (
                 lot_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 instrument_id TEXT NOT NULL,
@@ -141,7 +145,8 @@ def initialize() -> None:
                 paid_amount REAL CHECK(paid_amount IS NULL OR paid_amount > 0),
                 paid_currency TEXT,
                 notes TEXT,
-                platform TEXT,  -- broker / app / bank the purchase was made at (free text)
+                platform TEXT,  -- broker / app / bank the transaction was made at (free text)
+                side TEXT NOT NULL DEFAULT 'buy' CHECK(side IN ('buy','sell')),
                 FOREIGN KEY (instrument_id) REFERENCES instruments(instrument_id) ON DELETE CASCADE
             );
 
@@ -168,6 +173,7 @@ def initialize() -> None:
         )
         _migrate_lot_payment(conn)
         _migrate_lot_platform(conn)
+        _migrate_lot_side(conn)
 
 
 def _migrate_lot_payment(conn: sqlite3.Connection) -> None:
@@ -186,6 +192,17 @@ def _migrate_lot_platform(conn: sqlite3.Connection) -> None:
     if "platform" not in cols:
         try:
             conn.execute("ALTER TABLE lots ADD COLUMN platform TEXT")
+        except sqlite3.OperationalError as exc:  # another process added it a moment ago
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
+def _migrate_lot_side(conn: sqlite3.Connection) -> None:
+    """Transactions can be sells since Nov 2026; every older row was a purchase, which the default says."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(lots)")}
+    if "side" not in cols:
+        try:
+            conn.execute("ALTER TABLE lots ADD COLUMN side TEXT NOT NULL DEFAULT 'buy' CHECK(side IN ('buy','sell'))")
         except sqlite3.OperationalError as exc:  # another process added it a moment ago
             if "duplicate column" not in str(exc).lower():
                 raise
@@ -249,6 +266,93 @@ def upsert_instruments(rows: Iterable[dict]) -> int:
     return count
 
 
+_SAVE_INSTRUMENT = """
+    INSERT INTO instruments (instrument_id, name, asset_type, quantity, avg_cost, currency, market_symbol, price_divisor,
+                             notes, updated_at)
+    VALUES (?, ?, ?, 0, NULL, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(instrument_id) DO UPDATE SET
+        name=excluded.name, asset_type=excluded.asset_type, currency=excluded.currency,
+        market_symbol=excluded.market_symbol, price_divisor=excluded.price_divisor, notes=excluded.notes,
+        updated_at=CURRENT_TIMESTAMP
+"""
+
+
+def _instrument_values(row: dict) -> tuple:
+    return (
+        str(row["instrument_id"]).strip(),
+        str(row["name"]).strip(),
+        str(row["asset_type"]).strip(),
+        str(row.get("currency", "EUR") or "EUR").strip().upper(),
+        None if pd.isna(row.get("market_symbol")) or row.get("market_symbol") in (None, "") else str(row["market_symbol"]).strip(),
+        float(row.get("price_divisor", 1) or 1),
+        None if pd.isna(row.get("notes")) else str(row.get("notes", "")),
+    )
+
+
+def save_instrument(row: dict) -> None:
+    """Add or update a holding's description. Units and average cost come only from its buys and sells (owner
+    decision 2026-11-26): a new holding starts with none on its record, and an update leaves the record as it is
+    (an old holding's units, until record_to_buy turns them into a buy)."""
+    with connect() as conn:
+        conn.execute(_SAVE_INSTRUMENT, _instrument_values(row))
+
+
+def save_instruments(rows: Iterable[dict]) -> int:
+    count = 0
+    with connect() as conn:
+        for row in rows:
+            conn.execute(_SAVE_INSTRUMENT, _instrument_values(row))
+            count += 1
+    return count
+
+
+def create_instrument_with_buy(row: dict, lot: dict) -> None:
+    """A new holding and its first buy, together or not at all (the AI's "add a holding" card). An existing id
+    raises sqlite3.IntegrityError: this never updates a holding."""
+    with connect() as conn:
+        conn.execute(_SAVE_INSTRUMENT.split("ON CONFLICT")[0], _instrument_values(row))
+        conn.execute("INSERT INTO lots(instrument_id, buy_date, quantity, unit_price, paid_amount, paid_currency, notes, "
+                     "platform, side) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", _lot_values({**lot, "side": "buy"}))
+
+
+class NothingToConvert(ValueError):
+    pass
+
+
+def record_to_buy(instrument_id: str, buy_date: str, unit_price: float | None, platform: str | None) -> None:
+    """Turn the units on an old holding's record into one buy on `buy_date` (at its average cost, or `unit_price`)
+    and clear the record, in one transaction. Only for a holding with units on its record and no transactions."""
+    with connect() as conn:
+        row = conn.execute("SELECT quantity, avg_cost FROM instruments WHERE instrument_id = ?", (instrument_id,)).fetchone()
+        if row is None:
+            raise NothingToConvert("This holding no longer exists.")
+        if conn.execute("SELECT 1 FROM lots WHERE instrument_id = ? LIMIT 1", (instrument_id,)).fetchone():
+            raise NothingToConvert("This holding already has transactions: its units come from them.")
+        quantity = float(row["quantity"] or 0)
+        recorded = row["avg_cost"] if row["avg_cost"] is not None and float(row["avg_cost"]) > 0 else None
+        if recorded is not None and unit_price is not None:
+            raise NothingToConvert("This holding has an average cost on its record: the buy uses it.")
+        price = recorded if recorded is not None else unit_price
+        if quantity <= 0:
+            raise NothingToConvert("This holding has no units on its record to turn into a buy.")
+        if price is None or float(price) <= 0:
+            raise NothingToConvert("Enter the price per unit: this holding has no average cost on its record.")
+        lot = {"instrument_id": instrument_id, "buy_date": buy_date, "quantity": quantity, "unit_price": float(price),
+               "platform": platform, "side": "buy"}
+        conn.execute("INSERT INTO lots(instrument_id, buy_date, quantity, unit_price, paid_amount, paid_currency, notes, "
+                     "platform, side) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", _lot_values(lot))
+        conn.execute("UPDATE instruments SET quantity = 0, avg_cost = NULL, updated_at = CURRENT_TIMESTAMP "
+                     "WHERE instrument_id = ?", (instrument_id,))
+
+
+def record_only_ids() -> set[str]:
+    """Holdings whose units are on their record only (no transactions): the ones record_to_buy is for."""
+    with connect() as conn:
+        rows = conn.execute("SELECT instrument_id FROM instruments i WHERE quantity > 0 AND NOT EXISTS "
+                            "(SELECT 1 FROM lots l WHERE l.instrument_id = i.instrument_id)").fetchall()
+    return {r["instrument_id"] for r in rows}
+
+
 def get_instruments() -> pd.DataFrame:
     with connect() as conn:
         return pd.read_sql_query(
@@ -261,7 +365,10 @@ def delete_instrument(instrument_id: str) -> None:
         conn.execute("DELETE FROM instruments WHERE instrument_id = ?", (instrument_id,))
 
 
-def save_prices(instrument_id: str, prices: pd.DataFrame, source: str) -> int:
+def save_prices(instrument_id: str, prices: pd.DataFrame, source: str, replace_range: bool = False) -> int:
+    """Upsert daily closes. With replace_range, every row between the first and last date given is replaced
+    (same transaction), whatever its source: a Yahoo download is then the truth for its range, and no close from
+    another listing, an older adjustment or an import (a weekend close between adjusted ones) survives inside it."""
     if prices.empty:
         return 0
     records = []
@@ -275,6 +382,9 @@ def save_prices(instrument_id: str, prices: pd.DataFrame, source: str) -> int:
             currency = None
         records.append((instrument_id, dt, close, currency, source))
     with connect() as conn:
+        if replace_range and records:
+            conn.execute("DELETE FROM prices WHERE instrument_id = ? AND date BETWEEN ? AND ?",
+                         (instrument_id, min(r[1] for r in records), max(r[1] for r in records)))
         conn.executemany(
             """
             INSERT INTO prices(instrument_id, date, close, currency, source)
@@ -358,7 +468,7 @@ def add_lot(lot: dict) -> None:
 
 
 def get_lots(instrument_id: str | None = None) -> pd.DataFrame:
-    sql = "SELECT lot_id, instrument_id, buy_date, quantity, unit_price, paid_amount, paid_currency, notes, platform FROM lots"
+    sql = "SELECT lot_id, instrument_id, buy_date, side, quantity, unit_price, paid_amount, paid_currency, notes, platform FROM lots"
     params: tuple = ()
     if instrument_id is not None:
         sql += " WHERE instrument_id = ?"
@@ -367,8 +477,32 @@ def get_lots(instrument_id: str | None = None) -> pd.DataFrame:
         return pd.read_sql_query(sql + " ORDER BY instrument_id, buy_date, lot_id", conn, params=params)
 
 
+class SaleTooLarge(ValueError):
+    """A sale would be larger than the units held on its date, or would leave a later sale so.
+
+    `row` is the index, in the list given to add_lots, of the sale to blame (for a CSV line number)."""
+
+    def __init__(self, message: str, row: int):
+        super().__init__(message)
+        self.row = row
+
+
+class NoPurchases(SaleTooLarge):
+    """A sale on a holding that has no stored buy (none at all, or an old holding's units still on its record)."""
+
+
+class LotInUse(ValueError):
+    """A buy cannot be deleted while a later sale needs its units."""
+
+
 def delete_lot(lot_id: int) -> None:
     with connect() as conn:
+        row = conn.execute("SELECT instrument_id, side FROM lots WHERE lot_id = ?", (int(lot_id),)).fetchone()
+        if row is not None and row["side"] == "buy":
+            rest = conn.execute("SELECT lot_id, buy_date, side, quantity FROM lots WHERE instrument_id = ? AND lot_id != ?",
+                                (row["instrument_id"], int(lot_id))).fetchall()
+            if fifo_shortfall([dict(r) for r in rest]):
+                raise LotInUse("A later sale uses these units. Delete the sale first.")
         conn.execute("DELETE FROM lots WHERE lot_id = ?", (int(lot_id),))
 
 
@@ -413,6 +547,9 @@ def fx_usd_series(currency: str) -> pd.Series:
 def _lot_values(lot: dict) -> tuple:
     raw = lot.get("paid_amount")
     paid = None if raw is None or pd.isna(raw) or float(raw) <= 0 else float(raw)
+    side = str(lot.get("side") or "buy").strip().lower()
+    if side not in ("buy", "sell"):
+        raise ValueError("side must be buy or sell")
     return (
         str(lot["instrument_id"]).strip(),
         pd.to_datetime(lot["buy_date"]).date().isoformat(),
@@ -422,32 +559,74 @@ def _lot_values(lot: dict) -> tuple:
         (str(lot.get("paid_currency") or "").strip().upper() or None) if paid is not None else None,
         lot.get("notes") or None,
         (str(lot.get("platform") or "").strip()[:60] or None),
+        side,
     )
 
 
 def add_lots(lots: list[dict]) -> tuple[int, int]:
-    """Insert purchases in one transaction; exact duplicates of stored lots are skipped.
+    """Insert transactions in one transaction; exact duplicates of stored lots are skipped.
 
     Returns (added, skipped). A failure inserts nothing, so a retried import never half-duplicates.
+    A sale larger than the units held on its date (FIFO replay of everything stored plus the new rows,
+    checked after the duplicates are dropped) raises SaleTooLarge and inserts nothing.
+    The rows are stored by trade date, buys before sells on the same date, whatever order they were given in:
+    an export that lists the newest first (a sale above the buy it sells) imports the same as an oldest-first one.
     """
     added = skipped = 0
+    prepared = sorted(((index, _lot_values(lot)) for index, lot in enumerate(lots)),
+                      key=lambda p: (p[1][1], p[1][8] == "sell"))  # stable: ties keep the file's order
     with connect() as conn:
-        for lot in lots:
-            values = _lot_values(lot)
+        new_ids: dict[int, int] = {}      # lot_id of each inserted row -> its index in `lots`
+        first_sale: dict[str, int] = {}   # instrument_id -> index of its first inserted sale
+        # holdings without a transaction yet: their first one replaces the units on the record, for good (below)
+        firsts = {v[0] for _, v in prepared
+                  if not conn.execute("SELECT 1 FROM lots WHERE instrument_id = ? LIMIT 1", (v[0],)).fetchone()}
+        for index, values in prepared:
             duplicate = conn.execute(
                 "SELECT 1 FROM lots WHERE instrument_id=? AND buy_date=? AND quantity=? AND unit_price=? "
-                "AND paid_amount IS ? AND paid_currency IS ? AND platform IS ? LIMIT 1",
-                (*values[:6], values[7]),
+                "AND paid_amount IS ? AND paid_currency IS ? AND platform IS ? AND side=? LIMIT 1",
+                (*values[:6], values[7], values[8]),
             ).fetchone()
             if duplicate:
                 skipped += 1
                 continue
-            conn.execute(
-                "INSERT INTO lots(instrument_id, buy_date, quantity, unit_price, paid_amount, paid_currency, notes, platform) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            cursor = conn.execute(
+                "INSERT INTO lots(instrument_id, buy_date, quantity, unit_price, paid_amount, paid_currency, notes, platform, side) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 values,
             )
+            new_ids[cursor.lastrowid] = index
+            if values[8] == "sell":
+                first_sale[values[0]] = min(index, first_sale.get(values[0], index))
             added += 1
+        # Only a new sale can break the replay (an extra buy never does).
+        for instrument_id, index in first_sale.items():
+            stored = [dict(r) for r in conn.execute("SELECT lot_id, buy_date, side, quantity FROM lots WHERE instrument_id = ?",
+                                                    (instrument_id,)).fetchall()]
+            if not any(r["side"] == "buy" for r in stored):
+                # nothing to sell from yet: units come only from buys (an old holding's record: record-to-buy first)
+                held = conn.execute("SELECT quantity FROM instruments WHERE instrument_id = ?", (instrument_id,)).fetchone()
+                old = held is not None and (held["quantity"] or 0) > 0
+                raise NoPurchases("This holding's units are on its record without a buy: turn them into a buy on the "
+                                  "Holdings page first, then the sale." if old
+                                  else "This holding has no buys yet: record a buy first, then the sale.", index)
+            problem = fifo_shortfall(stored)
+            if problem is None:
+                continue
+            if problem["lot"]["lot_id"] in new_ids:
+                raise SaleTooLarge(shortfall_message(problem), new_ids[problem["lot"]["lot_id"]])
+            # An older sale is starved: blame the last new sale (in FIFO order) dated before it.
+            causes = [r for r in stored if r["lot_id"] in new_ids and r["side"] == "sell" and r["buy_date"] < problem["date"]]
+            if causes:
+                index = new_ids[max(causes, key=lambda r: (r["buy_date"], r["lot_id"]))["lot_id"]]
+            raise SaleTooLarge(f"That would leave your sale on {problem['date']} larger than the "
+                               f"{units_text(problem['held'])} you would hold then.", index)
+        # An old holding's first transaction replaces the units and cost on its record (the engine reads the
+        # transactions from now on): clear them in the same step, so deleting that transaction later can't bring the
+        # old units back (owner decision 2026-11-26: units and cost come only from buys and sells).
+        for instrument_id in firsts & {v[0] for i, v in prepared if i in new_ids.values()}:
+            conn.execute("UPDATE instruments SET quantity = 0, avg_cost = NULL, updated_at = CURRENT_TIMESTAMP "
+                         "WHERE instrument_id = ? AND (quantity != 0 OR avg_cost IS NOT NULL)", (instrument_id,))
     return added, skipped
 
 
@@ -460,6 +639,16 @@ def latest_price_currencies() -> dict[str, str]:
             " GROUP BY instrument_id) last ON p.instrument_id = last.instrument_id AND p.date = last.d"
         ).fetchall()
     return {r["instrument_id"]: str(r["currency"]).strip() for r in rows}
+
+
+def latest_closes() -> dict[str, float]:
+    """Each instrument's most recent stored close, as quoted (one query; the primary key serves the MAX)."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT p.instrument_id, p.close FROM prices p JOIN (SELECT instrument_id, MAX(date) AS d FROM prices"
+            " GROUP BY instrument_id) last ON p.instrument_id = last.instrument_id AND p.date = last.d"
+        ).fetchall()
+    return {r["instrument_id"]: float(r["close"]) for r in rows}
 
 
 def get_platforms() -> list[str]:

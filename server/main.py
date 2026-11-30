@@ -8,27 +8,31 @@ import asyncio
 import io
 import json
 import logging
+import math
 import os
+import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
 import pandas as pd
 from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from analyzer import advisor, db, llm, prefs, research
+from analyzer import advisor, attachments, db, llm, prefs, proposals, research, symbols
 from analyzer.persona import MAX_RULE_CHARS, MAX_RULES
-from analyzer.engine import MINOR_UNITS, analyze_history, bootstrap_scenarios, latest_price_currency
-from analyzer.portfolio import value_history
-from analyzer.market import CURRENCY_RE, download_fund_nav, fund_isin, fx_symbol, live_quote, search_instruments
+from analyzer.engine import analyze_history, bootstrap_scenarios, latest_price_currency, realized_by_sale
+from analyzer.portfolio import RateBook, intraday_value_history, value_history
+from analyzer.risk import risk_report
+from analyzer.market import COMMON_CURRENCIES, CURRENCY_RE, download_intraday, fx_symbol, live_quote, search_instruments
 from analyzer.portfolio import is_yahoo_symbol
-from analyzer.validation import ASSET_TYPE_CODES, LOTS_HEADER, validate_holdings, validate_lots
+from analyzer.validation import ASSET_TYPE_CODES, HOLDINGS_HEADER, LOTS_HEADER, validate_holdings, validate_lots
 from server import __version__, auth, claude_login
-from server.live import clean, hub
+from server.live import IMPORTED, LIVE_CHOICES, YAHOO, clean, hub
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("lia")
@@ -40,7 +44,8 @@ MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 # JSON; an AI question carries up to 24 earlier messages, whose answers can be long; CSV uploads are
 # MAX_UPLOAD_BYTES plus multipart overhead.
 MAX_JSON_BODY = 1024 * 1024
-MAX_ASK_BODY = 4 * 1024 * 1024
+# the 4 MB the history always had, plus up to 6 MB of attachments base64-encoded (8 MB) and JSON overhead
+MAX_ASK_BODY = 13 * 1024 * 1024
 MAX_MULTIPART_BODY = MAX_UPLOAD_BYTES + 1024 * 1024
 DEFAULT_DONATE_URL = "https://revolut.me/vargamolnarb"
 
@@ -162,6 +167,8 @@ class Credentials(BaseModel):
 
 class SetupBody(Credentials):
     code: str = Field(min_length=1, max_length=32)
+    # a new install's reporting currency, from the browser's region; ignored unless it is a listed one
+    base_currency: str | None = Field(default=None, max_length=3)
 
 
 class PasswordChange(BaseModel):
@@ -203,6 +210,9 @@ def auth_state(request: Request):
 @app.post("/api/auth/setup", dependencies=[Depends(auth.require_csrf)])
 def auth_setup(body: SetupBody, request: Request, response: Response):
     auth.setup(body.username, body.password, body.code)
+    code = (body.base_currency or "").strip().upper()
+    if code in COMMON_CURRENCIES and db.get_setting("base_currency") is None:
+        db.set_setting("base_currency", code)
     _set_cookie(response, auth.login(body.username, body.password, auth.client_ip(request)))
     return {"user": body.username.strip()}
 
@@ -287,12 +297,33 @@ async def portfolio_refresh(user: str = Depends(auth.require_user)):
 
 
 RANGE_DAYS = {"1W": 8, "1M": 31, "3M": 92, "6M": 183, "1Y": 366, "3Y": 1096, "ALL": None}
+# Intraday intervals each chart range offers (holding and portfolio charts): only what Yahoo serves for that
+# span (1-minute bars for 7 days, up to 30 minutes for 60, hourly for 730). Daily ("1d") is the stored prices.
+CHART_INTERVALS = {"1W": ("1m", "5m", "15m", "30m", "1h"), "1M": ("5m", "15m", "30m", "1h", "4h"),
+                   "3M": ("1h", "4h"), "6M": ("1h", "4h"), "1Y": ("1h", "4h")}
 
 
 @app.get("/api/portfolio/history")
 async def portfolio_history(range: Literal["1W", "1M", "3M", "6M", "1Y", "3Y", "ALL"] = "1Y",
+                            interval: Literal["1m", "5m", "15m", "30m", "1h", "4h", "1d"] = "1d",
                             user: str = Depends(auth.require_user)):
-    return jsonable({"range": range, **await asyncio.to_thread(value_history, RANGE_DAYS[range], db.base_currency())})
+    """Daily (stored) by default; a minute/hour interval rebuilds the total from Yahoo's bars when asked."""
+    if interval == "1d":
+        return jsonable({"range": range, "interval": interval, **await asyncio.to_thread(value_history, RANGE_DAYS[range], db.base_currency())})
+    if interval not in CHART_INTERVALS.get(range, ()):
+        raise HTTPException(400, f"Yahoo has no {interval} prices for a {range} chart.")
+    result = await asyncio.to_thread(intraday_value_history, RANGE_DAYS[range], interval, db.base_currency())
+    if result.get("error"):
+        raise HTTPException(502 if "Yahoo returned" in result["error"] else 400, result["error"])
+    return jsonable({"range": range, "interval": interval, **result})
+
+
+@app.get("/api/risk")
+async def risk(range: Literal["1Y", "3Y"] = "1Y", user: str = Depends(auth.require_user)):
+    """Concentration, exposure and the history of today's mix, from stored data (on a cold start only the
+    portfolio snapshot is built first, which may fetch quotes, as for /api/portfolio)."""
+    snapshot = hub.snapshot or await hub.refresh()
+    return jsonable({"range": range, **await asyncio.to_thread(risk_report, snapshot, RANGE_DAYS[range])})
 
 
 @app.get("/api/stream")
@@ -317,17 +348,34 @@ async def stream(request: Request, user: str = Depends(auth.require_user)):
 
 
 # ---------------------------------------------------------------- settings (reporting currency)
-COMMON_CURRENCIES = ["HUF", "EUR", "USD", "GBP", "CHF", "PLN", "CZK", "RON", "SEK", "NOK", "DKK", "JPY", "CNY",
-                     "AUD", "CAD"]
 
 
 class AppSettingsBody(BaseModel):
     base_currency: str = Field(min_length=3, max_length=3)
 
 
+def _app_settings() -> dict:
+    return {"base_currency": db.base_currency(), "currencies": COMMON_CURRENCIES,
+            "live_seconds": hub.seconds(), "live_choices": list(LIVE_CHOICES)}
+
+
 @app.get("/api/settings")
 def app_settings(user: str = Depends(auth.require_user)):
-    return {"base_currency": db.base_currency(), "currencies": COMMON_CURRENCIES}
+    return _app_settings()
+
+
+class LiveSettingsBody(BaseModel):
+    seconds: int
+
+
+@app.put("/api/settings/live")
+async def live_settings_save(body: LiveSettingsBody, user: str = Depends(auth.require_user)):
+    """How often live prices refresh while a browser is open; applies at once (async: it wakes the live loop)."""
+    try:
+        hub.set_seconds(body.seconds)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return _app_settings()
 
 
 @app.put("/api/settings")
@@ -341,7 +389,7 @@ async def app_settings_save(body: AppSettingsBody, user: str = Depends(auth.requ
             raise HTTPException(400, f"No exchange rate available for {code} (Yahoo symbol {fx_symbol(code)}).")
     db.set_setting("base_currency", code)
     await hub.refresh(force=True)
-    return {"base_currency": code, "currencies": COMMON_CURRENCIES}
+    return _app_settings()
 
 
 # ---------------------------------------------------------------- view preferences (synced across devices)
@@ -362,21 +410,36 @@ def prefs_patch(changes: dict = Body(...), user: str = Depends(auth.require_user
 
 
 # ---------------------------------------------------------------- instruments
+class FirstBuy(BaseModel):
+    """A new holding's first buy, stored with it in one step (?create=1 only)."""
+    buy_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    quantity: float = Field(gt=0)
+    unit_price: float = Field(default=0, ge=0)
+    paid_amount: float | None = Field(default=None, ge=0)
+    paid_currency: str | None = Field(default=None, pattern=r"^[A-Za-z]{3}$")
+    notes: str | None = Field(default=None, max_length=500)
+    platform: str | None = Field(default=None, max_length=60)
+
+
 class InstrumentBody(BaseModel):
+    """A holding's description. No units or cost: those come only from its buys and sells (owner decision
+    2026-11-26); a client that still sends quantity or avg_cost has them ignored."""
     instrument_id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=200)
     asset_type: str
-    quantity: float = Field(ge=0)
-    avg_cost: float | None = Field(default=None, ge=0)
     currency: str = Field(min_length=3, max_length=3)
     market_symbol: str | None = Field(default=None, max_length=64)
     price_divisor: float = Field(default=1.0, gt=0)
     notes: str | None = Field(default=None, max_length=1000)
+    buy: FirstBuy | None = None
 
 
 @app.get("/api/instruments")
 def instruments(user: str = Depends(auth.require_user)):
-    return jsonable(db.get_instruments().to_dict("records"))
+    """Every holding; `record_only`: its units are on its record without transactions (an old holding, to be
+    turned into a buy with POST /api/instruments/{id}/record-to-buy)."""
+    old = db.record_only_ids()
+    return jsonable([{**r, "record_only": r["instrument_id"] in old} for r in db.get_instruments().to_dict("records")])
 
 
 @app.post("/api/instruments")
@@ -387,7 +450,9 @@ async def instrument_save(body: InstrumentBody, create: bool = False, update: bo
     not silently re-created from a stale form."""
     if body.asset_type not in ASSET_TYPE_CODES:
         raise HTTPException(400, f"asset_type must be one of {', '.join(ASSET_TYPE_CODES)}")
-    row = body.model_dump()
+    if body.buy is not None and not create:
+        raise HTTPException(400, "A first buy can only come with a new holding (?create=1); add transactions otherwise.")
+    row = body.model_dump(exclude={"buy"})
     row["currency"] = row["currency"].strip().upper()
     existing = db.get_instruments()
     match = existing[existing["instrument_id"] == row["instrument_id"].strip()]
@@ -400,8 +465,53 @@ async def instrument_save(body: InstrumentBody, create: bool = False, update: bo
         # Purchases are stored in the holding's currency and price convention; changing either would
         # silently reinterpret every purchase.
         if old["currency"] != row["currency"] or float(old["price_divisor"]) != float(row["price_divisor"]):
-            raise HTTPException(409, "This holding has purchases: its currency and price divisor cannot change.")
-    db.upsert_instrument(row)
+            raise HTTPException(409, "This holding has transactions: its currency and price divisor cannot change.")
+    if body.buy is not None:
+        lot = body.buy.model_dump()
+        frame = pd.DataFrame([{**lot, "instrument_id": row["instrument_id"].strip(), "side": "buy",
+                               "paid_amount": "" if lot["paid_amount"] is None else str(lot["paid_amount"]),
+                               "paid_currency": lot["paid_currency"] or "", "quantity": str(lot["quantity"]),
+                               "unit_price": str(lot["unit_price"])}])
+        try:
+            (checked,) = validate_lots(frame, {row["instrument_id"].strip()}, db.base_currency())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc).removeprefix("CSV line 2: ")) from None
+        try:
+            db.create_instrument_with_buy(row, checked)
+        except sqlite3.IntegrityError:  # created meanwhile (another tab)
+            raise HTTPException(409, f"A holding with the ID {row['instrument_id'].strip()} already exists. Choose another ID.") from None
+    else:
+        db.save_instrument(row)
+    await hub.recompute()
+    raw_old = None if match.empty else match.iloc[0]["market_symbol"]
+    old_symbol = None if match.empty else ("" if pd.isna(raw_old) else str(raw_old).strip())  # a stored NULL reads as NaN
+    if old_symbol != str(row.get("market_symbol") or "").strip():  # new, or another symbol: not a notes edit
+        hub.request_refresh(row["instrument_id"].strip())  # its quote and daily history now, not an interval later
+    return {"ok": True}
+
+
+class RecordToBuyBody(BaseModel):
+    buy_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    unit_price: float | None = Field(default=None, gt=0)
+    platform: str | None = Field(default=None, max_length=60)
+
+
+@app.post("/api/instruments/{instrument_id}/record-to-buy")
+async def instrument_record_to_buy(instrument_id: str, body: RecordToBuyBody, user: str = Depends(auth.require_user)):
+    """Turn an old holding's recorded units into one buy on the date the owner picks (a one-time step: from then on
+    its units and cost come from transactions only)."""
+    try:
+        day = pd.Timestamp(body.buy_date)
+    except ValueError:
+        raise HTTPException(400, "The date is not a real date.") from None
+    if day > pd.Timestamp.today().normalize() or day.year < 1900:
+        raise HTTPException(400, "The date must be a past date.")
+    if body.unit_price is not None and not math.isfinite(body.unit_price):  # as POST /api/lots refuses it
+        raise HTTPException(400, "The price per unit must be a finite number.")
+    try:
+        db.record_to_buy(instrument_id, body.buy_date, body.unit_price, (body.platform or "").strip() or None)
+    except db.NothingToConvert as exc:
+        raise HTTPException(409, str(exc)) from None
     await hub.recompute()
     return {"ok": True}
 
@@ -411,7 +521,7 @@ async def instrument_delete(instrument_id: str, confirm_purchases: int = Query(0
                             user: str = Depends(auth.require_user)):
     lots = db.count_lots(instrument_id)
     if lots != confirm_purchases:
-        raise HTTPException(409, f"This also deletes {lots} purchase(s) and all stored prices. Confirm with confirm_purchases={lots}.")
+        raise HTTPException(409, f"This also deletes {lots} transaction(s) and all stored prices. Confirm with confirm_purchases={lots}.")
     db.delete_instrument(instrument_id)
     await hub.recompute()
     return {"ok": True}
@@ -429,15 +539,42 @@ async def instrument_detail(instrument_id: str, user: str = Depends(auth.require
     scenarios = [] if item["asset_type"] == "government_bond" else bootstrap_scenarios(instrument_id, history)
     row = next((r for r in (hub.snapshot or {}).get("rows", []) if r["id"] == instrument_id), None)
     prices = [{"date": d.date().isoformat(), "close": float(c)} for d, c in zip(history["date"], history["close"])]
+    lots = db.get_lots(instrument_id).to_dict("records")
+    base = db.base_currency()
+    # realized P/L of each sale (base currency; null when something it needs is unknown), for the transactions table
+    realized = realized_by_sale(item, lots, RateBook(base).rate, base)
+    for lot in lots:
+        lot["realized_base"] = realized.get(lot["lot_id"])
     return jsonable({
         "instrument": item, "position": row, "metrics": metrics, "scenarios": scenarios, "prices": prices,
-        "price_currency": latest_price_currency(history), "lots": db.get_lots(instrument_id).to_dict("records"),
+        "price_currency": latest_price_currency(history), "lots": lots,
     })
 
 
-# ---------------------------------------------------------------- purchases
+@app.get("/api/instruments/{instrument_id}/chart")
+async def instrument_chart(instrument_id: str, range: Literal["1W", "1M", "3M", "6M", "1Y"],
+                           interval: Literal["1m", "5m", "15m", "30m", "1h", "4h"], user: str = Depends(auth.require_user)):
+    """Intraday prices for one holding's chart, fetched from Yahoo when asked (never stored)."""
+    if interval not in CHART_INTERVALS[range]:
+        raise HTTPException(400, f"Yahoo has no {interval} prices for a {range} chart.")
+    items = db.get_instruments()
+    match = items[items["instrument_id"] == instrument_id]
+    if match.empty:
+        raise HTTPException(404, "No such holding.")
+    symbol = match.iloc[0]["market_symbol"]
+    if not is_yahoo_symbol(symbol):
+        raise HTTPException(400, "Only daily prices are available for this holding.")
+    frame, currency, error = await asyncio.to_thread(download_intraday, str(symbol).strip(), interval, RANGE_DAYS[range])
+    if error:
+        raise HTTPException(502, error)
+    points = [{"t": ts.strftime("%Y-%m-%dT%H:%M:%SZ"), "close": float(c)} for ts, c in zip(frame["ts"], frame["close"])]
+    return jsonable({"range": range, "interval": interval, "currency": currency, "points": points})
+
+
+# ---------------------------------------------------------------- transactions (buys and sells; stored in `lots`)
 class LotBody(BaseModel):
     instrument_id: str = Field(min_length=1, max_length=64)
+    side: Literal["buy", "sell"] = "buy"
     buy_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     quantity: float = Field(gt=0)
     unit_price: float = Field(default=0, ge=0)
@@ -461,9 +598,12 @@ async def lot_add(body: LotBody, user: str = Depends(auth.require_user)):
         rows = validate_lots(frame, set(db.get_instruments()["instrument_id"].astype(str)), db.base_currency())
     except ValueError as exc:
         raise HTTPException(400, str(exc).removeprefix("CSV line 2: ")) from None
-    added, skipped = db.add_lots(rows)
+    try:
+        added, skipped = db.add_lots(rows)
+    except db.SaleTooLarge as exc:
+        raise HTTPException(400, str(exc)) from None
     if skipped:
-        raise HTTPException(409, "An identical purchase is already recorded.")
+        raise HTTPException(409, "An identical transaction is already recorded.")
     await hub.recompute()
     return {"ok": True}
 
@@ -487,42 +627,24 @@ async def lookup(q: str = Query(min_length=2, max_length=60), user: str = Depend
 
 
 
-def _quote_out(price: float, raw_ccy: str | None, as_of: str | None, source: str) -> dict:
-    """{price (as quoted), currency (major), quote_currency (as quoted), divisor, as_of, source}."""
-    raw = (raw_ccy or "").strip()
-    major, divisor = MINOR_UNITS.get(raw, (raw.upper() or None, 1.0))
-    return {"price": price, "currency": major, "quote_currency": raw or None, "divisor": divisor,
-            "as_of": as_of, "source": source}
-
-
 @app.get("/api/quote")
 async def quote(symbol: str = Query(min_length=1, max_length=64), user: str = Depends(auth.require_user)):
-    """Price preview for a symbol before it is saved (see _quote_out)."""
-    symbol = symbol.strip()
-    isin = fund_isin(symbol)
-    if isin:
-        start = (pd.Timestamp.today() - pd.Timedelta(days=21)).date().isoformat()
-        frame, source, error = await asyncio.to_thread(download_fund_nav, isin, start)
-        if error or frame.empty:
-            raise HTTPException(404, error or f"No recent price for {isin}.")
-        last = frame.sort_values("date").iloc[-1]
-        return _quote_out(float(last["close"]), str(last["currency"]), pd.Timestamp(last["date"]).date().isoformat(), source)
-    if not is_yahoo_symbol(symbol):
-        raise HTTPException(400, "Use a Yahoo ticker such as VWCE.DE, or fund:<ISIN> for a Hungarian fund.")
-    q = await asyncio.to_thread(live_quote, symbol)
-    if not q.get("price"):
-        raise HTTPException(404, q.get("error") or f"No price for {symbol}.")
-    when = q.get("time")
-    return _quote_out(float(q["price"]), q.get("currency"), pd.Timestamp(when).isoformat() if when is not None else None,
-                      "Yahoo Finance")
+    """Price preview for a symbol before it is saved (analyzer/symbols.py; AI "add a holding" cards use it too)."""
+    try:
+        return await asyncio.to_thread(symbols.quote_symbol, symbol)
+    except symbols.SymbolError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
 
 
 @app.delete("/api/lots/{lot_id}")
 async def lot_delete(lot_id: int, instrument_id: str = Query(...), user: str = Depends(auth.require_user)):
     found = db.get_lots(instrument_id)
     if lot_id not in set(found["lot_id"].astype(int)):
-        raise HTTPException(404, "That purchase does not belong to this holding (it may have been deleted already).")
-    db.delete_lot(lot_id)
+        raise HTTPException(404, "That transaction does not belong to this holding (it may have been deleted already).")
+    try:
+        db.delete_lot(lot_id)
+    except db.LotInUse as exc:
+        raise HTTPException(409, str(exc)) from None
     await hub.recompute()
     return {"ok": True}
 
@@ -549,7 +671,16 @@ async def import_holdings(file: UploadFile = File(...), user: str = Depends(auth
         rows = validate_holdings(frame)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
-    count = db.upsert_instruments(rows)
+    # like the edit form: a holding with transactions keeps its currency and price divisor (they say how every
+    # stored transaction is read)
+    stored = {r["instrument_id"]: r for r in db.get_instruments().to_dict("records")}
+    for line, row in enumerate(rows, start=2):
+        old = stored.get(row["instrument_id"])
+        if old and db.count_lots(row["instrument_id"]) and (
+                old["currency"] != row["currency"] or float(old["price_divisor"]) != float(row["price_divisor"])):
+            raise HTTPException(400, f"CSV line {line}: {row['instrument_id']} has transactions: its currency and price "
+                                     "divisor cannot change.")
+    count = db.save_instruments(rows)  # never units or cost: those come from the transactions file
     await hub.refresh()
     return {"imported": count}
 
@@ -561,7 +692,10 @@ async def import_lots(file: UploadFile = File(...), user: str = Depends(auth.req
         rows = validate_lots(frame, set(db.get_instruments()["instrument_id"].astype(str)), db.base_currency())
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
-    added, skipped = db.add_lots(rows)
+    try:
+        added, skipped = db.add_lots(rows)
+    except db.SaleTooLarge as exc:  # nothing was stored; `row` indexes the file's data lines (line 1 is the header)
+        raise HTTPException(400, f"CSV line {exc.row + 2}: {exc}") from None
     await hub.recompute()
     return {"added": added, "skipped_duplicates": skipped}
 
@@ -579,19 +713,34 @@ async def import_prices(file: UploadFile = File(...), user: str = Depends(auth.r
     if "currency" not in frame.columns:
         frame["currency"] = None
     frame["currency"] = frame["currency"].replace("", None)
-    total = 0
+    total = kept = 0
+    items = {str(i["instrument_id"]): i for i in db.get_instruments().to_dict("records")}
     try:
         frame["close"] = pd.to_numeric(frame["close"].str.replace(",", ".", regex=False), errors="raise")
+        # each date read once, row by row (as save_prices reads them): the Yahoo check and the stored row agree
+        frame["date"] = [pd.to_datetime(d).date().isoformat() for d in frame["date"]]
         for iid, group in frame.groupby(frame["instrument_id"].str.strip()):
-            total += db.save_prices(iid, group[["date", "close", "currency"]], "CSV import")
+            item = items.get(iid, {})
+            fetched = is_yahoo_symbol(item.get("market_symbol")) and item.get("asset_type") != "government_bond"
+            stored = db.get_prices(iid) if fetched else pd.DataFrame()
+            # Yahoo wins over the range it covers (server/live.py, IMPORTED), for a holding it prices today; a
+            # holding whose ticker was removed takes the import, so wrong-listing closes can be corrected
+            if not stored.empty and (stored["source"] == YAHOO).any():
+                yahoo = stored.loc[stored["source"] == YAHOO, "date"]
+                first, last = yahoo.min().date().isoformat(), yahoo.max().date().isoformat()
+                fresh = group[~group["date"].between(first, last).to_numpy()]
+            else:
+                fresh = group
+            kept += len(group) - len(fresh)
+            total += db.save_prices(iid, fresh[["date", "close", "currency"]], IMPORTED)
     except Exception as exc:
         raise HTTPException(400, f"Could not import prices: {exc}") from None
     await hub.recompute()
-    return {"imported": total}
+    return {"imported": total, "kept_yahoo": kept}
 
 
 TEMPLATES = {
-    "holdings": "instrument_id,name,asset_type,quantity,avg_cost,currency,market_symbol,price_divisor,notes\n",
+    "holdings": HOLDINGS_HEADER + "\n",
     "lots": LOTS_HEADER + "\n",
     "prices": "instrument_id,date,close,currency\n",
 }
@@ -605,6 +754,7 @@ def template(kind: Literal["holdings", "lots", "prices"], user: str = Depends(au
 
 @app.get("/api/backup")
 def backup(user: str = Depends(auth.require_user)):
+    advisor.purge_conversations()  # expired AI conversations never reach a backup
     return Response(db.backup_bytes(), media_type="application/x-sqlite3",
                     headers={"Content-Disposition": 'attachment; filename="investment_analyzer_backup.sqlite3"'})
 
@@ -622,7 +772,9 @@ async def claude_status(user: str = Depends(auth.require_user)):
 @app.post("/api/claude/login")
 async def claude_login_start(user: str = Depends(auth.require_user)):
     try:
-        return {"url": await asyncio.to_thread(claude_login.start)}
+        url = await asyncio.to_thread(claude_login.start)
+        # No URL yet: Claude Code is downloading in the background; the UI polls /api/claude/status.
+        return {"url": url} if url else {"installing": True}
     except (claude_login.LoginError, ImportError) as exc:
         raise HTTPException(400, str(exc)) from None
 
@@ -641,6 +793,11 @@ async def claude_logout(user: str = Depends(auth.require_user)):
 
 
 # ---------------------------------------------------------------- AI advisor (any model)
+# An API key is printable ASCII without inner spaces (outer ones are trimmed); anything else would end
+# up in an HTTP header, where urllib raises and the traceback would log the key.
+KEY_PATTERN = r"^\s*[\x21-\x7e]+\s*$"
+
+
 class ProviderBody(BaseModel):
     id: str | None = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
     name: str = Field(min_length=1, max_length=80)
@@ -649,9 +806,17 @@ class ProviderBody(BaseModel):
     base_url: str = Field(default="", max_length=300)
     data_level: Literal["relative", "full"] = "relative"  # ignored: set only via /data-level (full needs confirm)
     web_research: bool = False
-    effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
-    api_key: str | None = Field(default=None, max_length=500)
+    effort: Literal["default", "low", "medium", "high", "xhigh", "max"] = "high"
+    api_key: str | None = Field(default=None, max_length=500, pattern=KEY_PATTERN)
     clear_key: bool = False
+
+
+class ModelListBody(BaseModel):
+    kind: Literal["anthropic", "openai_compat"]
+    base_url: str = Field(default="", max_length=300)
+    api_key: str | None = Field(default=None, max_length=500, pattern=KEY_PATTERN)
+    # an existing model whose saved key is used when no key is typed
+    provider_id: str | None = Field(default=None, max_length=32, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class SettingsBody(BaseModel):
@@ -663,6 +828,11 @@ class SettingsBody(BaseModel):
     rules_expected: list[Annotated[str, Field(max_length=MAX_RULE_CHARS)]] | None = Field(default=None, max_length=MAX_RULES)
 
 
+class AttachmentIn(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    data: str = Field(max_length=9 * 1024 * 1024)  # base64; "" is an empty file (it becomes an empty text part)
+
+
 class AskBody(BaseModel):
     question: str = Field(min_length=1, max_length=advisor.MAX_QUESTION_CHARS)
     history: list[dict] = Field(default_factory=list, max_length=40)
@@ -670,6 +840,14 @@ class AskBody(BaseModel):
     instrument_id: str | None = Field(default=None, max_length=64)
     # the level the conversation's answers were written at: a model whose level changed meanwhile gets a 409
     expected_level: Literal["relative", "full"] | None = None
+    # this question only (chosen in the chat); the model's saved effort when omitted
+    effort: Literal["default", "low", "medium", "high", "xhigh", "max"] | None = None
+    # the saved conversation this question and its answer are added to (made by the browser)
+    conversation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,40}$")
+    # the browser's id for this question: a retry replaces the saved answer instead of adding it twice
+    turn_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,40}$")
+    # files for this question only (base64); sniffed and converted per model in analyzer.attachments
+    attachments: list[AttachmentIn] = Field(default_factory=list, max_length=attachments.MAX_FILES)
 
 
 @app.get("/api/ai/presets")
@@ -680,6 +858,27 @@ def ai_presets(user: str = Depends(auth.require_user)):
 @app.get("/api/ai/providers")
 def ai_providers(user: str = Depends(auth.require_user)):
     return advisor.list_providers()
+
+
+@app.post("/api/ai/models")
+def ai_models(body: ModelListBody, user: str = Depends(auth.require_user)):
+    """The provider's model list for the Model suggestions; asked for with a button, never automatically."""
+    from analyzer import secrets_store
+    base_url = body.base_url.strip()
+    key = (body.api_key or "").strip() or None
+    if key is None and body.provider_id:
+        try:
+            saved = advisor.get_provider(body.provider_id)
+        except KeyError:
+            raise HTTPException(404, "No such AI model.") from None
+        # A saved key only ever goes where it was saved for: an edited URL or type needs the key typed again.
+        if saved.kind != body.kind or saved.base_url.strip().rstrip("/") != base_url.rstrip("/"):
+            raise HTTPException(400, "The base URL differs from the saved one: type the API key again to list models there.")
+        key = secrets_store.get(saved.secret_name)
+    try:
+        return llm.list_models(body.kind, base_url, key)
+    except llm.LLMError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @app.post("/api/ai/providers")
@@ -705,7 +904,7 @@ def ai_provider_delete(provider_id: str, user: str = Depends(auth.require_user))
 
 class DataLevelBody(BaseModel):
     data_level: Literal["relative", "full"]
-    # "full" sends amounts, quantities, costs, purchase dates, platforms and holding notes: the client must confirm it
+    # "full" sends amounts, quantities, costs, realized P/L, purchase and sale dates, platforms and holding notes: the client must confirm it
     confirm_full: bool = False
 
 
@@ -762,12 +961,24 @@ def ai_settings_save(body: SettingsBody, user: str = Depends(auth.require_user))
 
 @app.post("/api/advisor/ask")
 async def advisor_ask(body: AskBody, user: str = Depends(auth.require_user)):
-    snapshot = hub.snapshot or await hub.refresh()
+    snapshot = hub.snapshot
+    if snapshot is None or hub.quotes_age() > 2 * hub.seconds():  # after a pause with nobody watching: refresh first
+        try:
+            snapshot = await hub.refresh(manual=True) or snapshot
+        except Exception:
+            if snapshot is None:
+                raise
+            log.warning("could not refresh prices before an AI question; using the last snapshot")
     if body.instrument_id and not any(r["id"] == body.instrument_id for r in snapshot.get("rows", [])):
         raise HTTPException(404, "No such holding.")
     try:
+        files = attachments.decode([a.model_dump() for a in body.attachments])
+    except attachments.AttachmentError as exc:
+        raise HTTPException(400, str(exc)) from None
+    try:
         result = await asyncio.to_thread(advisor.ask, body.provider_id, body.question, body.history, snapshot,
-                                         body.instrument_id, expected_level=body.expected_level)
+                                         body.instrument_id, expected_level=body.expected_level, effort=body.effort,
+                                         conversation_id=body.conversation_id, turn_id=body.turn_id, files=files)
     except advisor.LevelChanged as exc:
         raise HTTPException(409, str(exc)) from None
     except KeyError as exc:
@@ -775,6 +986,75 @@ async def advisor_ask(body: AskBody, user: str = Depends(auth.require_user)):
     except (ValueError, llm.LLMError) as exc:
         raise HTTPException(502 if isinstance(exc, llm.LLMError) else 400, str(exc)) from None
     return jsonable(result)
+
+
+# Saved conversations: questions and answers kept in this server's database for CONVERSATION_KEEP_DAYS.
+CONVERSATION_ID = PathParam(pattern=r"^[A-Za-z0-9_-]{8,40}$")
+
+
+@app.get("/api/advisor/conversations")
+def advisor_conversations(user: str = Depends(auth.require_user)):
+    return advisor.list_conversations()
+
+
+@app.get("/api/advisor/conversations/{conversation_id}")
+def advisor_conversation(conversation_id: str = CONVERSATION_ID, user: str = Depends(auth.require_user)):
+    try:
+        return advisor.get_conversation(conversation_id)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from None
+
+
+@app.delete("/api/advisor/conversations/{conversation_id}")
+def advisor_conversation_delete(conversation_id: str = CONVERSATION_ID, user: str = Depends(auth.require_user)):
+    if not advisor.delete_conversation(conversation_id):
+        raise HTTPException(404, "No such conversation (it may have been deleted).")
+    return {"ok": True}
+
+
+@app.delete("/api/advisor/conversations")
+def advisor_conversations_delete_all(user: str = Depends(auth.require_user)):
+    return {"deleted": advisor.delete_conversation(None)}
+
+
+# Change cards (analyzer/proposals.py). The browser applies a card through the app's own endpoints; these two only
+# re-check a card against the current settings and record what became of it.
+class ProposalPreviewBody(BaseModel):
+    type: str = Field(max_length=40)
+    payload: dict
+    # the saved card's id: one already applied (another tab, a status save that failed) is never applied again
+    proposal_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{12}$")
+
+
+class ProposalStatusBody(BaseModel):
+    status: Literal["applied", "dismissed", "adjusted"]
+    # the date picked on a card that needed one, kept with it so the applied card still shows it after a reload
+    picked_date: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")  # \d: any script's digits
+
+
+@app.post("/api/advisor/proposals/preview")
+def advisor_proposal_preview(body: ProposalPreviewBody, user: str = Depends(auth.require_user)):
+    """Read-only: the card's before -> after as things stand now, or why it can't be applied any more."""
+    if body.proposal_id and advisor.proposal_applied(body.proposal_id):
+        return {"ok": False, "reason": "This change was already applied."}
+    return proposals.preview(body.type, body.payload, advisor.proposal_state())
+
+
+@app.post("/api/advisor/conversations/{conversation_id}/proposals/{proposal_id}")
+def advisor_proposal_status(body: ProposalStatusBody, conversation_id: str = CONVERSATION_ID,
+                            proposal_id: str = PathParam(pattern=r"^[0-9a-f]{12}$"), user: str = Depends(auth.require_user)):
+    try:
+        if body.picked_date:
+            try:
+                date.fromisoformat(body.picked_date)
+            except ValueError:
+                raise HTTPException(422, "picked_date is not a real date.") from None
+        advisor.set_proposal_status(conversation_id, proposal_id, body.status, body.picked_date)
+    except KeyError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except advisor.ProposalDone as exc:
+        raise HTTPException(409, str(exc)) from None
+    return {"ok": True}
 
 
 @app.get("/api/research")

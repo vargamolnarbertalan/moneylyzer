@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowDownLeft, ArrowUpRight, ShieldAlert, ShieldCheck } from "lucide-react";
-import { FULL_DETAIL_ITEMS, endpoints, errorMessage, type DataLevel, type Provider } from "../api";
+import { FULL_DETAIL_ITEMS, RELATIVE_ITEMS, endpoints, errorMessage, type DataLevel, type Provider } from "../api";
 import { Alert } from "../components/Alert";
 import { Card, CardHeader } from "../components/Card";
 import { BlockSkeleton } from "../components/Skeleton";
@@ -26,15 +26,15 @@ interface Flow {
 const FLOWS: readonly Flow[] = [
   {
     name: "Yahoo Finance — prices",
-    sends: "the ticker symbols of your holdings, every 60 seconds (daily history once a day).",
-    gets: "live quotes and daily closing prices.",
+    sends: "the ticker symbols of your holdings: for live quotes every minute by default (Settings → Display) while Moneylyzer is open in a browser, and once when the server starts; for daily history once a day; each minute while a chart shows a minute or hour interval, that holding's ticker (holding page) or all your tickers and currency pairs (portfolio chart).",
+    gets: "live quotes, daily closing prices, and minute or hour prices for that chart (not stored).",
     linkable: "ip",
     linkNote: "No name or account; Yahoo sees the server's IP address with the tickers.",
     sensitive: "Which listed instruments you hold (not how many).",
   },
   {
     name: "Yahoo Finance — exchange rates",
-    sends: "currency pairs such as USDEUR=X for the currencies you hold and report in, every 60 seconds.",
+    sends: "currency pairs such as USDEUR=X for the currencies you hold and report in, with the prices above.",
     gets: "exchange rates.",
     linkable: "ip",
     linkNote: "No name or account; the server's IP address.",
@@ -74,18 +74,18 @@ const FLOWS: readonly Flow[] = [
   },
   {
     name: "AI model (only when you ask)",
-    sends: "your question, your AI analyst rules, persona and investing preferences (including your country, if set), and portfolio weights and % changes; with full detail also your " + FULL_DETAIL_ITEMS + ".",
+    sends: "your question, your AI analyst rules, persona and investing preferences (including your country, if set), and portfolio " + RELATIVE_ITEMS + "; with full detail also your " + FULL_DETAIL_ITEMS + ". Files you attach to a question go with that question, at either level.",
     gets: "the answer and the sources it used.",
     linkable: "account",
     linkNote: "Yes: the provider knows the account you connected (Claude login or API key) and can link every question to it. A local model stays on your network.",
-    sensitive: "Your portfolio's composition and your goals; with full detail also your amounts, purchase history, where you hold what and your holding notes (free text).",
+    sensitive: "Your portfolio's composition and your goals; with full detail also your amounts, purchase and sale history, where you hold what and your holding notes (free text). Whatever is in a file you attach.",
   },
   {
-    name: "npm (once)",
-    sends: "a download request for the pinned Claude Code version, the first time you connect Claude.",
+    name: "npm",
+    sends: "a download request for the pinned Claude Code version: when you connect Claude, and after an app update that pins a different Claude Code, when you use Claude (signed in, or asking the Claude model). A failed download is retried an hour later, then less often, at most daily.",
     gets: "the Claude Code program, checked against npm's integrity hash.",
     linkable: "ip",
-    linkNote: "The server's IP address, once.",
+    linkNote: "The server's IP address, about once per Claude Code version (more often if downloads fail).",
     sensitive: null,
   },
 ];
@@ -101,7 +101,7 @@ export function PrivacyPage() {
         <CardHeader id="flows-h" title="What leaves this server" />
         <p className="sub">
           To fetch prices, news and answers, the server sends requests out. For each service: what goes out, what comes back, whether it can be tied to
-          you, and what it reveals. Everything else — holdings, purchases, amounts, the database and your account — stays on this server.
+          you, and what it reveals. Everything else — holdings, transactions, amounts, the database and your account — stays on this server.
         </p>
         <ul className="flow-list">
           {FLOWS.map((f) => (
@@ -152,8 +152,15 @@ function AiSharing() {
     <Card as="section" id="ai" aria-labelledby="ai-share-h">
       <CardHeader id="ai-share-h" title="What the AI analyst may see" />
       <p className="sub">
-        Set per connected model. Relative figures are weights and percentage changes only. Full detail adds your {FULL_DETAIL_ITEMS}.
+        Set per connected model. Relative figures are {RELATIVE_ITEMS} only. Full detail adds your {FULL_DETAIL_ITEMS}.
         A local model keeps everything on your network.
+      </p>
+      <p className="sub">
+        Your questions and the answers (with the model, effort, sources and what was shared, never your portfolio data itself) are saved on this
+        server as Recent conversations in the AI analyst: for 90 days after the last answer, at most the 100 newest. Delete one or all there;
+        backups you already downloaded keep what they had. Files you attach to a question go to that model with that question only, whatever
+        you set for it below. Moneylyzer doesn't keep the files, only their names and sizes; an answer that quotes one is saved like any answer.
+        On a question with files, Claude login with web research may search the web but not open pages, so hidden text in a file can't make it visit an address.
       </p>
       {providers.loading && !providers.data ? (
         <BlockSkeleton rows={2} />

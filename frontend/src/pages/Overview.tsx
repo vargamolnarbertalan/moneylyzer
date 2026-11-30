@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { ChartBar, ChartPie, Info, LayoutGrid } from "lucide-react";
-import { endpoints, type HistoryRange, type Row, type Snapshot } from "../api";
+import { ChartBar, ChartPie, LayoutGrid } from "lucide-react";
+import { endpoints, type HistoryRange, type IntradayHistory, type Row, type Snapshot } from "../api";
+import { INTERVALS, defaultInterval, intervalOptions, intervalsFor, isYahooSymbol, useIntraday, type Interval } from "../intraday";
 import { AdvisorCard } from "../components/AdvisorCard";
 import { Alert } from "../components/Alert";
 import { AreaChart } from "../components/AreaChart";
 import { Tween } from "../components/Tween";
 import { Card, CardHeader } from "../components/Card";
+import { Explain } from "../components/Explain";
 import { DataTable, type Column, type PhoneSortOption } from "../components/DataTable";
 import { Donut } from "../components/Donut";
 import { Pill } from "../components/Pill";
@@ -14,7 +16,7 @@ import { OverviewSkeleton, Skeleton } from "../components/Skeleton";
 import { Sparkline } from "../components/Sparkline";
 import { Treemap } from "../components/Treemap";
 import { chipColor, chipText } from "../chip";
-import { DASH, asOfLabel, axisFormatter, isNum, localISODate, money, plainPct, priceWithCcy, qty, signClass, signedMoney, typeLabel } from "../format";
+import { DASH, asOfLabel, axisFormatter, isNum, localISODate, money, mwrBasis, plainPct, priceWithCcy, qty, signClass, signedMoney, typeLabel } from "../format";
 import { useResource, useTitle } from "../hooks";
 import { usePref } from "../prefs";
 import { useLive } from "../live";
@@ -104,10 +106,11 @@ function ErrorStrip({ errors, onDismiss }: { errors: string[]; onDismiss: () => 
 function Hero({ snap }: { snap: Snapshot }) {
   const t = snap.totals;
   const base = snap.base_currency;
-  const currencies = new Set(snap.rows.map((r) => r.currency)).size;
+  const currencies = new Set(snap.rows.filter((r) => !r.closed).map((r) => r.currency)).size;
   const unvalued = t.holdings - t.valued;
+  const hasSales = snap.rows.some((r) => r.sells > 0); // only then is there a realized P/L to show
   return (
-    <div className="hero">
+    <div className={hasSales ? "hero four" : "hero"}>
       <Card className="total">
         <div className="k">Portfolio value</div>
         <div className="big">
@@ -119,7 +122,9 @@ function Hero({ snap }: { snap: Snapshot }) {
         </div>
       </Card>
       <Card className="pnl">
-        <div className="k">Unrealized P/L</div>
+        <div className="k">
+          Unrealized P/L <Explain term="unrealizedPL" />
+        </div>
         <div className="mid">
           <Tween tone={signClass} value={t.pnl_base} format={(v) => signedMoney(v, base)} unit={base} />
         </div>
@@ -127,7 +132,32 @@ function Hero({ snap }: { snap: Snapshot }) {
           <Pill fraction={t.pnl_pct} /> <span className="keep">vs. what you paid</span>
           {t.with_pnl < t.holdings && <> · {t.with_pnl} of {t.holdings} holdings</>}
         </div>
+        {(t.mwr || t.mwr_left_out > 0) && (
+          <div className="sub">
+            <span className="keep">Return</span> <Explain term="xirr" /> {t.mwr ? <Pill fraction={t.mwr.rate} /> : DASH} {t.mwr && <span className="keep">{mwrBasis(t.mwr)}</span>}
+            {t.mwr_left_out > 0 && (
+              <>
+                {" "}
+                · without {t.mwr_left_out} {t.mwr_left_out === 1 ? "holding" : "holdings"} whose value or a transaction amount is unknown
+              </>
+            )}
+          </div>
+        )}
       </Card>
+      {hasSales && (
+        <Card className="realized">
+          <div className="k">
+            Realized P/L <Explain term="realizedPL" />
+          </div>
+          <div className="mid">
+            <Tween tone={signClass} value={t.realized_base} format={(v) => signedMoney(v, base)} unit={base} />
+          </div>
+          <div className="sub">
+            <span className="keep">{isNum(t.realized_base) ? "on units you sold, oldest first" : "a sale is missing its price or a rate"}</span>
+            {t.closed > 0 && <> · {t.closed} closed</>}
+          </div>
+        </Card>
+      )}
       <Card className="today">
         <div className="k">Today</div>
         <div className="mid">
@@ -191,10 +221,71 @@ function ValueChart({ snap }: { snap: Snapshot }) {
   const chartCcy = history.data?.currency || base;
   const axis = useMemo(() => axisFormatter(values, chartCcy), [values, chartCcy]);
 
+  // Minute/hour intervals: the total rebuilt from Yahoo's bars, refreshed every minute while in view.
+  const yahoo = snap.rows.some((r) => isYahooSymbol(r.symbol) && r.type !== "government_bond"); // as the server counts
+  const [picked, setPicked] = useState<{ range: RangeValue; interval: Interval } | null>(null);
+  const offered = intervalsFor(range, yahoo);
+  const interval: Interval = picked?.range === range && offered.includes(picked.interval) ? picked.interval : defaultInterval(range, yahoo);
+  const intraday = interval !== "1d";
+  const { current, stale } = useIntraday<IntradayHistory>(`${range}|${interval}|${base}|${holdingsCount}`, intraday, () =>
+    endpoints.intradayHistory(range, interval),
+  );
+  const bars = useMemo(() => current?.data?.points ?? [], [current?.data]);
+  const barValues = useMemo(() => bars.map((p) => p.value), [bars]);
+  const barLabels = useMemo(() => bars.map((p) => asOfLabel(p.t)), [bars]); // memoised: thousands of bars
+  const barCcy = current?.data?.currency || base;
+  const barAxis = useMemo(() => axisFormatter(barValues, barCcy), [barValues, barCcy]);
+  const what = INTERVALS[interval].adjective;
+  const dailyOnly = (current?.data?.daily_only ?? []).map((id) => snap.rows.find((r) => r.id === id)?.name ?? id);
+  const status = !intraday
+    ? ""
+    : !current
+      ? `Loading ${what} values from Yahoo…`
+      : current.error
+        ? current.error
+        : stale
+          ? "Could not refresh the values from Yahoo."
+          : `Showing ${what} values.`; // no count: it would be announced again on every refresh
+
   return (
     <Card as="section" aria-labelledby="value-chart-h">
-      <CardHeader id="value-chart-h" title="Value over time" aside={<Segmented label="Chart range" options={RANGES} value={range} onChange={setRange} />} />
-      {history.loading && !history.data ? (
+      <CardHeader
+        id="value-chart-h"
+        title="Value over time"
+        term="valueChart"
+        aside={
+          <div className="chart-controls">
+            {offered.length > 1 && (
+              <Segmented label="Value interval" options={intervalOptions(offered)} value={interval} onChange={(v) => setPicked({ range, interval: v })} />
+            )}
+            <Segmented label="Chart range" options={RANGES} value={range} onChange={setRange} />
+          </div>
+        }
+      />
+      <p className="sr-only" role="status">
+        {status}
+      </p>
+      {intraday ? (
+        !current ? (
+          <div className="chart-empty">Loading {what} values from Yahoo…</div>
+        ) : current.error ? (
+          <div className="chart-empty">{current.error} Pick 1D for the stored daily curve.</div>
+        ) : barValues.length < 2 ? (
+          <div className="chart-empty">Yahoo has no {what} prices for this range.</div>
+        ) : (
+          <AreaChart
+            values={barValues}
+            labels={barLabels}
+            fmt={barAxis}
+            fmtTip={(v) => money(v, barCcy)}
+            fmtDelta={(v) => signedMoney(v, barCcy)}
+            resetKey={`${range}|${interval}|${barCcy}`}
+            tone="accent"
+            live={!stale}
+            label={`Portfolio value in ${barCcy}, ${range}, ${INTERVALS[interval].name} steps`}
+          />
+        )
+      ) : history.loading && !history.data ? (
         <Skeleton h="calc(var(--chart-h) + 50px)" /* the chart plus its compare row: nothing below moves */ />
       ) : history.error && !history.data ? (
         <Alert tone="err">
@@ -222,13 +313,13 @@ function ValueChart({ snap }: { snap: Snapshot }) {
           <AreaChart values={values} labels={labels} fmt={axis} fmtTip={(v) => money(v, chartCcy)} fmtDelta={(v) => signedMoney(v, chartCcy)} resetKey={`${history.data?.range ?? range}|${chartCcy}|${history.data?.seq ?? 0}`} busy={history.loading} tone="accent" live label={`Portfolio value in ${chartCcy}, ${history.data?.range ?? range}`} />
         </div>
       )}
-      <details className="note-more">
-        <summary>
-          <Info aria-hidden="true" />
-          How it's calculated
-        </summary>
-        <p className="note">Rebuilt from stored daily prices × your purchases, converted at each day's rate; holdings without purchases use today's quantity.</p>
-      </details>
+      {intraday && current?.data && bars.length > 1 && (
+        <p className="note">
+          {stale && current.at && `Could not refresh from Yahoo: these are the values from ${asOfLabel(current.at)}. `}
+          {bars.length} {what} values in your local time, at the moments your holdings traded.
+          {dailyOnly.length > 0 && ` At their latest daily price: ${dailyOnly.join(", ")} (Yahoo had no ${what} prices).`}
+        </p>
+      )}
     </Card>
   );
 }
@@ -262,9 +353,9 @@ function Allocation({ rows, total, base }: { rows: Row[]; total: number | null; 
   const restWeight = rest.reduce((a, r) => a + (r.weight as number), 0);
   return (
     <Card as="section" className="alloc" aria-labelledby="alloc-h">
-      <CardHeader id="alloc-h" title="Allocation" aside={<Segmented label="Allocation view" options={ALLOC_VIEWS} value={view} onChange={setView} />} />
+      <CardHeader id="alloc-h" title="Allocation" term="allocation" aside={<Segmented label="Allocation view" options={ALLOC_VIEWS} value={view} onChange={setView} />} />
       {valued.length === 0 ? (
-        <p className="sub">Nothing has a price yet.</p>
+        <p className="sub">{rows.length > 0 && rows.every((r) => r.closed) ? "No open holdings: everything has been sold." : "Nothing has a price yet."}</p>
       ) : view === "grid" ? (
         <>
           <Treemap rows={valued} />
@@ -378,6 +469,7 @@ function makeColumns(base: string): readonly Column<Row>[] {
     {
       key: "pl",
       header: "P/L",
+      term: "unrealizedPL",
       sortKey: "pnl_pct",
       align: "right",
       className: "c-pl",
@@ -388,11 +480,34 @@ function makeColumns(base: string): readonly Column<Row>[] {
         </span>
       ),
     },
+    {
+      key: "mwr",
+      header: "Return",
+      term: "xirr",
+      sortKey: "mwr",
+      align: "right",
+      className: "c-ret",
+      cell: (r) =>
+        r.mwr ? (
+          <span className="ret" title={mwrBasis(r.mwr)}>
+            <Pill fraction={r.mwr.rate} />
+            {/* the column is narrow: the short form shows, the full one is read out and in the tooltip */}
+            <small aria-hidden="true">{r.mwr.annualised ? "a year" : `since ${r.mwr.since}`}</small>
+            <span className="sr-only">{mwrBasis(r.mwr)}</span>
+          </span>
+        ) : (
+          <span className="ret" title="Needs transactions with known amounts">
+            {DASH}
+          </span>
+        ),
+    },
   ];
 }
 
-function HoldingsList({ rows, base, flashes }: { rows: Row[]; base: string; flashes: Record<string, "up" | "down"> }) {
+function HoldingsList({ rows: all, base, flashes }: { rows: Row[]; base: string; flashes: Record<string, "up" | "down"> }) {
   const columns = useMemo(() => makeColumns(base), [base]);
+  // Closed holdings (everything sold) are not part of the portfolio: they live on the Holdings page.
+  const rows = useMemo(() => all.filter((r) => !r.closed), [all]);
   const sf = useSortFilter<Row>({
     id: "overview-holdings",
     rows,
@@ -403,6 +518,7 @@ function HoldingsList({ rows, base, flashes }: { rows: Row[]; base: string; flas
       pnl_pct: { type: "number", value: (r) => r.pnl_pct },
       today_pct: { type: "number", value: (r) => r.today_pct },
       weight: { type: "number", value: (r) => r.weight },
+      mwr: { type: "number", value: (r) => r.mwr?.rate ?? null },
     },
     search: (r) => [r.name, r.id, r.symbol, typeLabel(r.type), r.currency].filter(Boolean).join(" "),
     defaultSort: { key: "value", dir: "desc" },

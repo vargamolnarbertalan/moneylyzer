@@ -23,10 +23,31 @@ export interface Row {
   pnl_pct: Nullable<number>;
   today_base: Nullable<number>;
   today_pct: Nullable<number>;
+  /** Transactions recorded (buys and sells). */
   lots: number;
+  /** How many of them are sells. */
+  sells: number;
+  /** Profit on the units sold (first in, first out), in the base currency; null when something it needs is unknown. */
+  realized_base: Nullable<number>;
+  /** Everything bought has been sold: no value, no weight; only the realized P/L remains. */
+  closed: boolean;
   spark: number[];
   check: string;
   weight: Nullable<number>;
+  /** Money-weighted return in the base currency (null: no transactions, or an amount is unknown). */
+  mwr: Nullable<MoneyWeighted>;
+}
+
+/** XIRR from a year of history on; under a year the money-weighted return for the period (not annualised). */
+export interface MoneyWeighted {
+  rate: number;
+  annualised: boolean;
+  /** The first transaction's date (ISO). */
+  since: string;
+  /** The last flow: today while held, else the last sale (ISO). */
+  until: string;
+  /** Still held: the period runs until today. */
+  ongoing: boolean;
 }
 
 export interface Totals {
@@ -35,10 +56,19 @@ export interface Totals {
   pnl_pct: Nullable<number>;
   today_base: Nullable<number>;
   today_pct: Nullable<number>;
+  /** Null as soon as one holding's realized P/L is unknown. */
+  realized_base: Nullable<number>;
+  /** Holdings still held: closed ones are not counted here or in the figures below. */
   holdings: number;
+  closed: number;
   valued: number;
   with_pnl: number;
   with_today: number;
+  /** Over every holding with transactions whose amounts are known, sold-out ones included. */
+  mwr: Nullable<MoneyWeighted>;
+  mwr_holdings: number;
+  /** Holdings with transactions left out because an amount (price or rate) is unknown. */
+  mwr_left_out: number;
 }
 
 export interface Snapshot {
@@ -56,6 +86,61 @@ export interface Snapshot {
 export interface HistoryPoint {
   date: string;
   value: number;
+}
+
+export interface RiskHolding {
+  id: string;
+  name: string;
+  /** Share of the whole portfolio's value. */
+  weight: number;
+  /** Share among the holdings measured: the same 100% the risk shares add up to. */
+  mix_weight: number;
+  volatility: number;
+  max_drawdown: number;
+  /** Share of the portfolio's variance (the shares add up to 1); null when the portfolio does not move. */
+  risk_share: Nullable<number>;
+}
+
+export interface RiskHistory {
+  error?: string;
+  from: string;
+  to: string;
+  observations: number;
+  /** Share of today's value the figures cover (holdings with enough daily prices). */
+  covered_weight: number;
+  /** Holdings left out, with why (no prices across the whole range, no exchange rate, ...); also sent with some errors. */
+  excluded?: { name: string; reason: string }[];
+  volatility: number;
+  max_drawdown: { value: number; peak: string; trough: string };
+  worst_day: { value: number; date: string };
+  worst_month: Nullable<{ value: number; month: string }>;
+  /** On weekly returns; `from` is later than the range's start when the benchmark's stored prices start later. */
+  beta: Nullable<{ value: number; correlation: number; benchmark: string; currency: string; from: string; to: string; weeks: number }>;
+  /** Why there is no beta, when `beta` is null. */
+  beta_note: Nullable<string>;
+  holdings: RiskHolding[];
+  drawdown: { date: string; value: number }[];
+}
+
+export interface RiskReport {
+  range: "1Y" | "3Y";
+  base_currency: string;
+  concentration: Nullable<{ largest: { id: string; name: string; weight: number }; top3: number; effective: number; holdings: number }>;
+  /** Holdings still held but without a value right now (no price or exchange rate), so in no weight. */
+  unvalued: string[];
+  exposure: { currency: { key: string; weight: number }[]; type: { key: string; weight: number }[] };
+  history: RiskHistory;
+}
+
+export interface IntradayHistory {
+  range: string;
+  interval: string;
+  currency: string;
+  /** Oldest first; `t` is UTC. */
+  points: { t: string; value: number }[];
+  included: string[];
+  /** Holdings Yahoo had no minute/hour prices for: valued at their stored daily price. */
+  daily_only: string[];
 }
 
 export interface HistoryResponse {
@@ -78,18 +163,21 @@ export interface Instrument {
   price_divisor: number;
   notes: Nullable<string>;
   updated_at?: Nullable<string>;
+  /** Units on its record without transactions (an old holding): turned into a buy once, with endpoints.recordToBuy. */
+  record_only?: boolean;
 }
 
+/** A holding's description. No units or cost: those come only from its buys and sells (owner decision 2026-11-26). */
 export interface InstrumentInput {
   instrument_id: string;
   name: string;
   asset_type: string;
-  quantity: number;
-  avg_cost: Nullable<number>;
   currency: string;
   market_symbol: Nullable<string>;
   price_divisor: number;
   notes: Nullable<string>;
+  /** Create only: the holding's first buy, stored with it in one step (both or neither). */
+  buy?: Omit<LotInput, "instrument_id" | "side" | "notes"> & { notes?: Nullable<string> };
 }
 
 export interface Metrics {
@@ -127,21 +215,30 @@ export interface PricePoint {
   close: number;
 }
 
+export type Side = "buy" | "sell";
+
+/** One transaction: a buy or a sell (the API still calls them lots). */
 export interface Lot {
   lot_id: number;
   instrument_id: string;
+  /** The trade date. */
   buy_date: string;
+  side: Side;
   quantity: number;
   unit_price: number;
+  /** What was paid (buy) or received (sell), fees included, in paid_currency. */
   paid_amount: Nullable<number>;
   paid_currency: Nullable<string>;
   notes: Nullable<string>;
-  /** Broker / app / bank the purchase was made at (free text). */
+  /** Broker / app / bank the transaction was made at (free text). */
   platform?: Nullable<string>;
+  /** Sells only: realized P/L in the base currency; null when unknown (and for buys). */
+  realized_base?: Nullable<number>;
 }
 
 export interface LotInput {
   instrument_id: string;
+  side?: Side;
   buy_date: string;
   quantity: number;
   unit_price: number;
@@ -173,6 +270,15 @@ export interface QuotePreview {
   source: string;
 }
 
+export interface IntradayChart {
+  range: string;
+  interval: string;
+  /** As Yahoo quotes it ("GBp"). */
+  currency: string;
+  /** Oldest first; `t` is UTC ("2026-11-25T14:30:00Z"). */
+  points: { t: string; close: number }[];
+}
+
 export interface InstrumentDetail {
   instrument: Instrument;
   position: Nullable<Row>;
@@ -189,7 +295,15 @@ export interface AuthState {
 }
 
 export interface ClaudeStatus {
+  /** Connect can work here: Claude Code is installed, or the server can download it on the first Connect. */
   available: boolean;
+  /** False until the first Connect has downloaded Claude Code onto the server. */
+  installed?: boolean;
+  install_note?: string;
+  /** The background download of Claude Code (only while it is not installed). */
+  download?: ClaudeDownload;
+  /** Why Connect cannot work on this server (only when available is false). */
+  reason?: string;
   loggedIn: boolean;
   authMethod?: Nullable<string>;
   subscription?: Nullable<string>;
@@ -197,16 +311,29 @@ export interface ClaudeStatus {
   error?: string;
 }
 
+export interface ClaudeDownload {
+  downloading: boolean;
+  done: number;
+  total: Nullable<number>;
+  error: Nullable<string>;
+}
+
 export interface AppSettings {
   base_currency: string;
   currencies: string[];
+  /** How often live prices refresh while a browser is open. */
+  live_seconds: number;
+  live_choices: number[];
 }
 
 export type ProviderKind = "claude_code" | "anthropic" | "openai_compat";
 export type DataLevel = "relative" | "full";
 /** What "full detail" adds, in one place for every text that describes it (server: analyzer/persona.py). */
-export const FULL_DETAIL_ITEMS = "amounts, quantities, costs, purchase dates, platforms and holding notes";
-export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+/** What a model sees at the relative level (the one shared text, like FULL_DETAIL_ITEMS below). */
+export const RELATIVE_ITEMS = "weights, % changes and whether a holding is sold out";
+export const FULL_DETAIL_ITEMS ="amounts, quantities, costs, realized profit, purchase and sale dates, platforms and holding notes";
+/** "default" sends no effort: the model's own default. */
+export type Effort = "default" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface Provider {
   id: string;
@@ -222,6 +349,8 @@ export interface Provider {
   local: boolean;
   key_hint: Nullable<string>;
   can_browse: boolean;
+  /** Whether an effort is sent for this model (Claude login always; Claude API for models that document it). */
+  takes_effort: boolean;
 }
 
 export interface ProviderInput {
@@ -254,6 +383,8 @@ export interface Preferences {
   horizon: Horizon;
   risk: Risk;
   allow_short_term: boolean;
+  /** Direct buy/sell/hold recommendations; confirmed opt-in, off by default. */
+  allow_recommendations: boolean;
   language: "auto" | "en" | "hu";
   /** Country of residence as the user wrote it; empty = the analyst infers it and asks. */
   country: string;
@@ -285,6 +416,13 @@ export interface AdvisorShared {
   web_research: boolean;
   /** Holdings whose notes were sent (full detail only). */
   notes?: number;
+  /** Files attached to this question (names and sizes; they went to this model only). */
+  files?: AttachedFile[];
+}
+
+export interface AttachedFile {
+  name: string;
+  size: number;
 }
 
 export interface AdvisorSource {
@@ -292,12 +430,96 @@ export interface AdvisorSource {
   url: string;
 }
 
+/** A change the AI analyst suggested (server: analyzer/proposals.py). `changes` were computed from the settings
+ *  when the answer came; the card re-checks them (endpoints.proposalPreview) before applying. */
+export interface ProposalCard {
+  id: string;
+  type:
+    | "rules.add"
+    | "rules.remove"
+    | "preferences.update"
+    | "settings.base_currency"
+    | "holding.add"
+    | "holding.update"
+    | "purchase.add"
+    | "holding.delete"
+    | "purchase.delete";
+  /** The card in the form the server re-checks it (endpoints.proposalPreview); opaque to the browser for holdings. */
+  payload: { rule?: string; changes?: Partial<Preferences>; currency?: string; [key: string]: unknown };
+  summary: string;
+  reason: string;
+  changes: ProposalChange[];
+  /** The question to ask before a second press: a delete, or a change that loses or overwrites something. Such a
+   *  card is never part of "Apply all"; the preview says whether it (still) asks. */
+  confirm?: string;
+  /** A buy or sale whose date wasn't given: the card shows a date field and sends the date with its payload. */
+  needs_date?: boolean;
+  /** The date picked when such a card was applied (saved with its status). */
+  picked_date?: string;
+  status: "pending" | "applied" | "dismissed" | "adjusted";
+}
+
+export interface ProposalChange {
+  label: string;
+  /** null: nothing before (a new rule) or nothing after (a removed rule). */
+  before: Nullable<string>;
+  after: Nullable<string>;
+  /** Follows from other cards on the same holding (units held after a transaction): "Apply all" doesn't compare it. */
+  derived?: boolean;
+  /** The trade's date: a date field on a card that needs one; never compared (it is what the user picks). */
+  date?: boolean;
+}
+
+/** The body for the app's own endpoint, built by the server from today's state (holdings and transactions). */
+export type ProposalApply = Partial<InstrumentInput> &
+  Partial<LotInput> & { instrument_id?: string; confirm_purchases?: number; lot_id?: number; preferences?: Partial<Preferences> };
+
+export type ProposalPreview =
+  | {
+      ok: true;
+      summary: string;
+      changes: ProposalChange[];
+      payload: ProposalCard["payload"];
+      apply: Nullable<ProposalApply>;
+      confirm: Nullable<string>;
+    }
+  /** retry: the price source didn't answer; the same card may work in a moment. */
+  | { ok: false; reason: string; retry?: boolean };
+
 export interface AdvisorAnswer {
   text: string;
+  /** Change cards from this answer, and a note per suggestion that couldn't become one. */
+  proposals?: ProposalCard[];
+  proposal_notes?: string[];
   model: string;
   sources: AdvisorSource[];
   provider: { id: string; name: string; kind: ProviderKind };
+  /** The effort this answer ran at; null for a model that takes none (OpenAI-compatible). */
+  effort?: Effort | null;
   shared: AdvisorShared;
+}
+
+/** What a saved or shown answer keeps besides its text. */
+export type AnswerMeta = Pick<AdvisorAnswer, "provider" | "model" | "effort" | "sources" | "shared" | "proposals" | "proposal_notes">;
+
+/** A saved AI analyst conversation in the Recent list (no messages). */
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  provider_id: Nullable<string>;
+  provider_name: Nullable<string>;
+  model: Nullable<string>;
+  created_at: string;
+  updated_at: string; // "YYYY-MM-DD HH:MM:SS", UTC
+  count: number;
+}
+
+export interface SavedConversation {
+  id: string;
+  title: string;
+  provider_id: Nullable<string>;
+  updated_at: string;
+  messages: { id: string; role: "user" | "assistant"; content: string; files?: AttachedFile[]; meta?: AnswerMeta }[];
 }
 
 export interface MarketItem {
@@ -425,8 +647,9 @@ export const endpoints = {
   authState: () => api.get<AuthState>("/api/auth/state"),
   login: (username: string, password: string) =>
     api.post<{ user: string }>("/api/auth/login", { username, password }, { keepOn401: true }),
-  setup: (username: string, password: string, code: string) =>
-    api.post<{ user: string }>("/api/auth/setup", { username, password, code }, { keepOn401: true }),
+  /** baseCurrency: the new install's reporting currency (from the browser's region). */
+  setup: (username: string, password: string, code: string, baseCurrency: string) =>
+    api.post<{ user: string }>("/api/auth/setup", { username, password, code, base_currency: baseCurrency }, { keepOn401: true }),
   logout: () => api.post<{ ok: boolean }>("/api/auth/logout"),
   /** Which "not financial advice" notice version the owner accepted (src/legal.ts holds the text). */
   disclaimer: () => api.get<{ accepted_version: string | null; accepted_at: string | null }>("/api/disclaimer"),
@@ -438,6 +661,9 @@ export const endpoints = {
   portfolio: () => api.get<Snapshot>("/api/portfolio"),
   refresh: () => api.post<Snapshot>("/api/portfolio/refresh"),
   history: (range: HistoryRange) => api.get<HistoryResponse>(`/api/portfolio/history?range=${encodeURIComponent(range)}`),
+  /** The portfolio total at each minute/hour bar, rebuilt from Yahoo's prices when asked. */
+  intradayHistory: (range: HistoryRange, interval: string) =>
+    api.get<IntradayHistory>(`/api/portfolio/history?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`),
 
   instruments: () => api.get<Instrument[]>("/api/instruments"),
   /** Update only: 404 if the holding was deleted meanwhile (the edit form must never re-create one). */
@@ -447,8 +673,14 @@ export const endpoints = {
   deleteInstrument: (id: string, confirmPurchases: number) =>
     api.del<{ ok: boolean }>(`/api/instruments/${encodeURIComponent(id)}?confirm_purchases=${confirmPurchases}`),
   instrument: (id: string) => api.get<InstrumentDetail>(`/api/instruments/${encodeURIComponent(id)}`),
+  /** Intraday prices for the holding chart, fetched from Yahoo on demand (daily ones are in `instrument`). */
+  instrumentChart: (id: string, range: string, interval: string) =>
+    api.get<IntradayChart>(`/api/instruments/${encodeURIComponent(id)}/chart?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`),
 
   addLot: (body: LotInput) => api.post<{ ok: boolean }>("/api/lots", body),
+  /** An old holding's recorded units become one buy on `buy_date` (at its average cost, or `unit_price`). */
+  recordToBuy: (id: string, body: { buy_date: string; unit_price: Nullable<number>; platform: Nullable<string> }) =>
+    api.post<{ ok: boolean }>(`/api/instruments/${encodeURIComponent(id)}/record-to-buy`, body),
   platforms: () => api.get<string[]>("/api/platforms"),
   lookup: (q: string) => api.get<LookupResult[]>(`/api/lookup?q=${encodeURIComponent(q)}`),
   quote: (symbol: string) => api.get<QuotePreview>(`/api/quote?symbol=${encodeURIComponent(symbol)}`),
@@ -457,9 +689,11 @@ export const endpoints = {
 
   settings: () => api.get<AppSettings>("/api/settings"),
   saveSettings: (baseCurrency: string) => api.put<AppSettings>("/api/settings", { base_currency: baseCurrency }),
+  saveLiveSeconds: (seconds: number) => api.put<AppSettings>("/api/settings/live", { seconds }),
 
   claudeStatus: () => api.get<ClaudeStatus>("/api/claude/status"),
-  claudeLogin: () => api.post<{ url: string }>("/api/claude/login"),
+  /** A sign-in URL, or `installing` while Claude Code downloads in the background (poll claudeStatus). */
+  claudeLogin: () => api.post<{ url?: string; installing?: boolean }>("/api/claude/login"),
   claudeCode: (code: string) => api.post<ClaudeStatus>("/api/claude/code", { code }),
   claudeLogout: () => api.post<ClaudeStatus>("/api/claude/logout"),
 
@@ -469,6 +703,9 @@ export const endpoints = {
   setDataLevel: (id: string, data_level: DataLevel, confirm_full: boolean) =>
     api.post<{ ok: boolean; data_level: DataLevel }>(`/api/ai/providers/${encodeURIComponent(id)}/data-level`, { data_level, confirm_full }),
   saveProvider: (body: ProviderInput) => api.post<{ id: string }>("/api/ai/providers", body),
+  /** The provider's own model list (Claude API or OpenAI-compatible); a saved key is used when none is typed. */
+  listModels: (body: { kind: "anthropic" | "openai_compat"; base_url: string; api_key?: string; provider_id?: string }) =>
+    api.post<{ models: string[]; total: number }>("/api/ai/models", body),
   deleteProvider: (id: string) => api.del<{ ok: boolean }>(`/api/ai/providers/${encodeURIComponent(id)}`),
   makeDefaultProvider: (id: string) => api.post<{ ok: boolean }>(`/api/ai/providers/${encodeURIComponent(id)}/default`),
   testProvider: (id: string) => api.post<{ ok: boolean; model: string; reply: string }>(`/api/ai/providers/${encodeURIComponent(id)}/test`),
@@ -478,9 +715,22 @@ export const endpoints = {
   savePrefs: (changes: Record<string, unknown>) => api.patch<Record<string, unknown>>("/api/prefs", changes),
   saveAiSettings: (body: { persona?: string; preferences?: Partial<Preferences>; rules?: string[]; rules_expected?: string[] }) => api.put<AiSettings>("/api/ai/settings", body),
   /** expected_level: the level the conversation's answers were written at (409 if the model's level changed). */
-  ask: (body: { question: string; history: ChatTurn[]; provider_id?: string; instrument_id?: string; expected_level?: DataLevel }) =>
+  ask: (body: { question: string; history: ChatTurn[]; provider_id?: string; instrument_id?: string; expected_level?: DataLevel; effort?: Effort; conversation_id?: string; turn_id?: string; attachments?: { name: string; data: string }[] }) =>
     api.post<AdvisorAnswer>("/api/advisor/ask", body),
   research: () => api.get<Research>("/api/research"),
+  risk: (range: "1Y" | "3Y") => api.get<RiskReport>(`/api/risk?range=${range}`),
+  conversations: () => api.get<ConversationSummary[]>("/api/advisor/conversations"),
+  conversation: (id: string) => api.get<SavedConversation>(`/api/advisor/conversations/${encodeURIComponent(id)}`),
+  /** `proposalId`: the card's id, so one already applied (another tab) is refused instead of applied again. */
+  proposalPreview: (type: ProposalCard["type"], payload: ProposalCard["payload"], proposalId?: string) =>
+    api.post<ProposalPreview>("/api/advisor/proposals/preview", { type, payload, proposal_id: proposalId ?? null }),
+  proposalStatus: (conversationId: string, proposalId: string, status: Exclude<ProposalCard["status"], "pending">, pickedDate?: string) =>
+    api.post<{ ok: true }>(`/api/advisor/conversations/${encodeURIComponent(conversationId)}/proposals/${encodeURIComponent(proposalId)}`, {
+      status,
+      picked_date: pickedDate ?? null,
+    }),
+  deleteConversation: (id: string) => api.del<{ ok: boolean }>(`/api/advisor/conversations/${encodeURIComponent(id)}`),
+  deleteAllConversations: () => api.del<{ deleted: number }>("/api/advisor/conversations"),
 };
 
 export function errorMessage(err: unknown): string {

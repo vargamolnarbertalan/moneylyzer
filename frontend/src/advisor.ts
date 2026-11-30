@@ -1,20 +1,29 @@
 // Advisor conversation helpers: the quick prompts, the sessionStorage-backed conversation, the hand-over
 // from the Overview card, and the history the API wants.
-import type { AdvisorAnswer, ChatTurn, DataLevel } from "./api";
+import type { AnswerMeta, AttachedFile, ChatTurn, DataLevel, Effort } from "./api";
+import { EFFORTS } from "./effort";
 import { readSession, removeSession, writeSession } from "./storage";
 
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  /** Only on questions: the files attached to it (names and sizes; the files themselves are not kept). */
+  files?: AttachedFile[];
   /** Only on answers. */
-  meta?: Pick<AdvisorAnswer, "provider" | "model" | "sources" | "shared">;
+  meta?: AnswerMeta;
 }
 
 export interface Chat {
+  /** The saved conversation this chat's answers go to (Recent conversations). */
+  conversationId: string;
   providerId: string | null;
+  /** Effort chosen in this conversation; null means the model's saved effort. Never saved to the model. */
+  effort?: Effort | null;
   messages: ChatMessage[];
 }
+
+const isEffort = (v: unknown): v is Effort => typeof v === "string" && (EFFORTS as readonly string[]).includes(v);
 
 const CHAT_KEY = "lia-advisor-chat";
 const PENDING_KEY = "lia-advisor-pending";
@@ -36,9 +45,14 @@ export const QUICK_PROMPTS: readonly QuickPrompt[] = [
       "Daily briefing: what moved in my portfolio today and why, which news items matter for my holdings and which are noise, and what, if anything, deserves my attention. Keep it short.",
   },
   {
+    label: "Monthly check-up",
+    question:
+      "Give me a monthly check-up of my portfolio in these sections, in this order: Summary (three lines); What changed this month (holdings, markets, news); Rules and preferences (each standing rule and preference: met, drifting or broken, with the figure that shows it); Risks to watch; Data gaps (anything missing, stale or unpriced, or \"none\"). Finish with Recommendations if direct recommendations are enabled for me, otherwise with Options.",
+  },
+  {
     label: "Diversification score",
     question:
-      "Score my diversification from 0 to 100 and show the working: (1) concentration: the Herfindahl index (the sum of squared weights) and the effective number of holdings (1 divided by it); (2) the combined weight of my top 3 holdings; (3) how spread my currencies are; (4) the share of all holding pairs (n × (n − 1) / 2) correlated above 0.7, where pairs not listed are weaker than the weakest listed. For each part give the formula, its sub-score and its weight in the total. Then give the total, the three biggest drivers and, in general terms, what would raise the score, without naming instruments to buy or sell. Where sector or region data is not supplied, say so instead of guessing.",
+      "Score my diversification from 0 to 100 and show the working: (1) concentration: the Herfindahl index (the sum of squared weights) and the effective number of holdings (1 divided by it); (2) the combined weight of my top 3 holdings; (3) how spread my currencies are; (4) the share of all holding pairs (n × (n − 1) / 2) correlated above 0.7, where pairs not listed are weaker than the weakest listed. For each part give the formula, its sub-score and its weight in the total. Then give the total, the three biggest drivers and what would raise the score most. Where sector or region data is not supplied, say so instead of guessing.",
   },
   {
     label: "SWOT analysis",
@@ -58,7 +72,7 @@ export const QUICK_PROMPTS: readonly QuickPrompt[] = [
   {
     label: "Platforms & fees",
     question:
-      "Review where I hold my investments and what that costs me. Compare the platforms in my purchases with the two or three strongest alternatives available in my country on commissions, currency conversion, custody and account fees, plans, investor protection and product range, checked live with sources and dates. Then set out my options (keep as is, consolidate or split) with the cost, risk and effort of each, and whether buying government securities directly from the state is better, in general terms, without naming securities to buy. If you cannot see my platforms or my country, ask me where I hold my investments and where I live; never ask for amounts.",
+      "Review where I hold my investments and what that costs me. Compare the platforms in my purchases with the two or three strongest alternatives available in my country on commissions, currency conversion, custody and account fees, plans, investor protection and product range, checked live with sources and dates. Then set out my options (keep as is, consolidate or split) with the cost, risk and effort of each, and whether buying government securities directly from the state is better. If you cannot see my platforms or my country, ask me where I hold my investments and where I live; never ask for amounts.",
   },
   {
     label: "Stress test",
@@ -68,12 +82,12 @@ export const QUICK_PROMPTS: readonly QuickPrompt[] = [
   {
     label: "Five perspectives",
     question:
-      "Review my portfolio from five perspectives, a short paragraph each: a cautious investor close to retirement, a long-term growth investor, a macro strategist, a planner focused on costs and taxes, and a sceptic looking for what could go badly wrong. Then say where they agree and where they disagree. Keep it in general terms, without naming instruments to buy or sell.",
+      "Review my portfolio from five perspectives, a short paragraph each: a cautious investor close to retirement, a long-term growth investor, a macro strategist, a planner focused on costs and taxes, and a sceptic looking for what could go badly wrong. Then say where they agree and where they disagree.",
   },
   {
     label: "Rules & drift check",
     question:
-      "Check my portfolio against my standing rules, my preferences and my notes, and list every breach, and any drift from targets they state, with its size. Then describe three ways to rebalance (new money only, partial, full) with the effect, costs and tax points of each in general terms, without naming instruments to buy or sell.",
+      "Check my portfolio against my standing rules, my preferences and my notes, and list every breach, and any drift from targets they state, with its size. Then describe three ways to rebalance (new money only, partial, full) with the effect, costs and tax points (in general terms) of each.",
   },
   {
     label: "Buying habits",
@@ -91,15 +105,27 @@ export function newId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+const CONVERSATION_ID = /^[A-Za-z0-9_-]{8,40}$/;
+
+/** A new, empty conversation (its own id: the server saves its answers under it). */
+export function freshChat(providerId: string | null, effort: Effort | null = null): Chat {
+  return { conversationId: newId(), providerId, effort, messages: [] };
+}
+
 export function loadChat(): Chat {
   const c = readSession<Chat>(CHAT_KEY);
-  if (!c || !Array.isArray(c.messages)) return { providerId: null, messages: [] };
+  if (!c || !Array.isArray(c.messages)) return freshChat(null);
   const messages = c.messages.filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string");
-  return { providerId: typeof c.providerId === "string" ? c.providerId : null, messages };
+  return {
+    conversationId: typeof c.conversationId === "string" && CONVERSATION_ID.test(c.conversationId) ? c.conversationId : newId(),
+    providerId: typeof c.providerId === "string" ? c.providerId : null,
+    effort: isEffort(c.effort) ? c.effort : null,
+    messages,
+  };
 }
 
 export function saveChat(chat: Chat): void {
-  writeSession(CHAT_KEY, { providerId: chat.providerId, messages: chat.messages.slice(-80) });
+  writeSession(CHAT_KEY, { conversationId: chat.conversationId, providerId: chat.providerId, effort: chat.effort ?? null, messages: chat.messages.slice(-80) });
 }
 
 export function clearChat(): void {
@@ -119,10 +145,42 @@ export function takeQueuedQuestion(): { question: string; holding: string | null
 }
 
 /** The last turns before a question, as the API wants them: plain question and answer text, at most 24 entries. */
+/** Index of the oldest message the next question still sends (historyBefore keeps the last MAX_HISTORY);
+ *  0 while the whole conversation fits. Messages before it are no longer seen by the analyst. */
+export function memoryStart(messages: readonly ChatMessage[]): number {
+  return Math.max(0, messages.length - MAX_HISTORY);
+}
+
+/** The conversation as a Markdown document: questions, answers with their model, effort and sources. */
+export function conversationMarkdown(messages: readonly ChatMessage[], exportedAt: Date, aiNote: string): string {
+  const lines = [`# AI analyst conversation`, "", `Exported from Moneylyzer on ${exportedAt.toISOString().slice(0, 16).replace("T", " ")} UTC.`, "", `> ${aiNote}`];
+  for (const m of messages) {
+    if (m.role === "user") {
+      lines.push("", "## Question", "", m.content);
+      if (m.files?.length) lines.push("", "Attached: " + m.files.map((f) => f.name).join(", "));
+      continue;
+    }
+    const meta = m.meta;
+    const by = meta ? [meta.provider.name, meta.model, meta.effort ? (meta.effort === "default" ? "model default effort" : `effort ${meta.effort}`) : null].filter(Boolean).join(" · ") : null;
+    lines.push("", by ? `## Answer (${by})` : "## Answer", "", m.content);
+    const sources = meta?.sources ?? [];
+    if (sources.length) {
+      lines.push("", "Sources:");
+      for (const s of sources) lines.push(`- [${(s.title || s.url).replace(/[[\]]/g, "")}](${s.url})`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
 export function historyBefore(messages: readonly ChatMessage[], index: number): ChatTurn[] {
   return messages
     .slice(0, index)
-    .map((m) => ({ role: m.role, content: m.content }) satisfies ChatTurn)
+    // files go with their own question only: say so, or a follow-up ("row 12 of that statement?") invites
+    // the model to answer from its earlier summary as if it still had the file
+    .map((m) => ({
+      role: m.role,
+      content: m.files?.length ? `${m.content}\n\n(Attached to this question and not sent again: ${m.files.map((f) => f.name).join(", ")}.)` : m.content,
+    }) satisfies ChatTurn)
     .slice(-MAX_HISTORY);
 }
 
