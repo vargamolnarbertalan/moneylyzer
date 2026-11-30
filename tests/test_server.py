@@ -194,6 +194,16 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(r.json(), {"imported": 1, "kept_yahoo": 1})
         prices = db.get_prices("Y").set_index("date")
         self.assertEqual((prices.loc["2025-03-03", "close"], prices.loc["2025-03-04", "close"]), (100.0, 11.0))
+        # each row's date read once: the check and the stored row agree, whatever the format
+        db.save_prices("Y", pd.DataFrame({"date": ["2025-03-10"], "close": [100.0], "currency": "USD"}), live.YAHOO)
+        mixed = "instrument_id,date,close,currency\nY,2025-03-05,12,USD\nY,2025-03-10 10:00,13,USD\n"
+        r = self.client.post("/api/import/prices", files={"file": ("p.csv", io.BytesIO(mixed.encode()), "text/csv")}, headers=H)
+        self.assertEqual(r.json(), {"imported": 0, "kept_yahoo": 2})  # both inside Yahoo's range now
+        self.assertEqual(db.get_prices("Y").set_index("date").loc["2025-03-10", "close"], 100.0)
+        # a holding whose ticker was removed takes the import: wrong-listing closes can be corrected
+        db.upsert_instrument({"instrument_id": "Y", "name": "Y", "asset_type": "stock", "currency": "USD"})
+        r = self.client.post("/api/import/prices", files={"file": ("p.csv", io.BytesIO(csv.encode()), "text/csv")}, headers=H)
+        self.assertEqual(r.json(), {"imported": 2, "kept_yahoo": 0})
 
     def test_buys_only_review_fixes(self):
         self.setup_account()
@@ -227,9 +237,18 @@ class ApiTests(unittest.TestCase):
         r = self.client.post(base + "0123456789ab", headers=H, json={"status": "applied", "picked_date": "2026-01-02"})
         self.assertEqual(r.json(), {"ok": True})
         self.client.post(base + "ba9876543210", headers=H, json={"status": "applied", "picked_date": "2026-01-02"})
-        self.assertEqual(self.client.post(base + "ba9876543210", headers=H, json={"status": "applied", "picked_date": "2.1."}).status_code, 422)
+        for bad in ("2.1.", "9999-99-99", "".join(chr(0x0660 + int(c)) if c.isdigit() else c for c in "2026-01-02")):
+            with self.subTest(bad=bad):
+                r = self.client.post(base + "0123456789ab", headers=H, json={"status": "applied", "picked_date": bad})
+                self.assertEqual(r.status_code, 422)
+        self.client.post(base + "0123456789ab", headers=H, json={"status": "applied", "picked_date": "2025-12-31"})
+        # an applied card is never applied again, whatever tab still shows it
+        prev = self.client.post("/api/advisor/proposals/preview", headers=H,
+                                json={"type": "rules.add", "payload": {"rule": "x"}, "proposal_id": "0123456789ab"}).json()
+        self.assertEqual(prev, {"ok": False, "reason": "This change was already applied."})
         saved = self.client.get("/api/advisor/conversations/conv-date-1").json()["messages"][1]["meta"]["proposals"]
-        self.assertEqual([p.get("picked_date") for p in saved], ["2026-01-02", None])  # only a card that needed a date
+        self.assertEqual([p.get("picked_date") for p in saved], ["2026-01-02", None])  # only a card that needed a date,
+        # and the first date stays (the repeated "applied" above with 2025-12-31 changed nothing)
 
     def test_a_failed_card_check_costs_only_the_cards(self):
         self.setup_account()

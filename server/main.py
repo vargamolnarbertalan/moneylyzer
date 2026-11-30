@@ -12,7 +12,7 @@ import math
 import os
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -714,15 +714,23 @@ async def import_prices(file: UploadFile = File(...), user: str = Depends(auth.r
         frame["currency"] = None
     frame["currency"] = frame["currency"].replace("", None)
     total = kept = 0
+    items = {str(i["instrument_id"]): i for i in db.get_instruments().to_dict("records")}
     try:
         frame["close"] = pd.to_numeric(frame["close"].str.replace(",", ".", regex=False), errors="raise")
+        # each date read once, row by row (as save_prices reads them): the Yahoo check and the stored row agree
+        frame["date"] = [pd.to_datetime(d).date().isoformat() for d in frame["date"]]
         for iid, group in frame.groupby(frame["instrument_id"].str.strip()):
-            # Yahoo wins on the dates it covers (server/live.py, IMPORTED): its adjusted close stays
-            stored = db.get_prices(iid)
-            yahoo = ({d.date().isoformat() for d in stored.loc[stored["source"] == YAHOO, "date"]}
-                     if not stored.empty else set())
-            days = pd.to_datetime(group["date"], errors="raise").dt.date.astype(str)
-            fresh = group[~days.isin(yahoo).to_numpy()]
+            item = items.get(iid, {})
+            fetched = is_yahoo_symbol(item.get("market_symbol")) and item.get("asset_type") != "government_bond"
+            stored = db.get_prices(iid) if fetched else pd.DataFrame()
+            # Yahoo wins over the range it covers (server/live.py, IMPORTED), for a holding it prices today; a
+            # holding whose ticker was removed takes the import, so wrong-listing closes can be corrected
+            if not stored.empty and (stored["source"] == YAHOO).any():
+                yahoo = stored.loc[stored["source"] == YAHOO, "date"]
+                first, last = yahoo.min().date().isoformat(), yahoo.max().date().isoformat()
+                fresh = group[~group["date"].between(first, last).to_numpy()]
+            else:
+                fresh = group
             kept += len(group) - len(fresh)
             total += db.save_prices(iid, fresh[["date", "close", "currency"]], IMPORTED)
     except Exception as exc:
@@ -1014,17 +1022,21 @@ def advisor_conversations_delete_all(user: str = Depends(auth.require_user)):
 class ProposalPreviewBody(BaseModel):
     type: str = Field(max_length=40)
     payload: dict
+    # the saved card's id: one already applied (another tab, a status save that failed) is never applied again
+    proposal_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{12}$")
 
 
 class ProposalStatusBody(BaseModel):
     status: Literal["applied", "dismissed", "adjusted"]
     # the date picked on a card that needed one, kept with it so the applied card still shows it after a reload
-    picked_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    picked_date: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")  # \d: any script's digits
 
 
 @app.post("/api/advisor/proposals/preview")
 def advisor_proposal_preview(body: ProposalPreviewBody, user: str = Depends(auth.require_user)):
     """Read-only: the card's before -> after as things stand now, or why it can't be applied any more."""
+    if body.proposal_id and advisor.proposal_applied(body.proposal_id):
+        return {"ok": False, "reason": "This change was already applied."}
     return proposals.preview(body.type, body.payload, advisor.proposal_state())
 
 
@@ -1032,6 +1044,11 @@ def advisor_proposal_preview(body: ProposalPreviewBody, user: str = Depends(auth
 def advisor_proposal_status(body: ProposalStatusBody, conversation_id: str = CONVERSATION_ID,
                             proposal_id: str = PathParam(pattern=r"^[0-9a-f]{12}$"), user: str = Depends(auth.require_user)):
     try:
+        if body.picked_date:
+            try:
+                date.fromisoformat(body.picked_date)
+            except ValueError:
+                raise HTTPException(422, "picked_date is not a real date.") from None
         advisor.set_proposal_status(conversation_id, proposal_id, body.status, body.picked_date)
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from None

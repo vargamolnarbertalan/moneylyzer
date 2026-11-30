@@ -69,7 +69,7 @@ async function checkAndSave(
   { confirmed = false, loose = false, date }: { confirmed?: boolean; loose?: boolean; date?: string } = {},
 ): Promise<Checked> {
   if (card.needs_date && !date) return { blocked: "Pick the date first." };
-  const now = await endpoints.proposalPreview(card.type, payloadOf(card, date));
+  const now = await endpoints.proposalPreview(card.type, payloadOf(card, date), card.id);
   if (!now.ok) return { blocked: now.reason };
   // the summary names the holding: a different one now (its id reused) is a change even when the rows look alike
   if (now.summary !== title || JSON.stringify(rowsOf(now.changes, loose)) !== JSON.stringify(rowsOf(shown, loose)))

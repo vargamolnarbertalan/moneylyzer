@@ -1,12 +1,13 @@
 """The advisor layer: providers, persona settings, and the context pack sent with each question.
 
 Privacy: the context is built per provider data level.
-- "relative" (default): names, tickers, types, currencies, weights, % changes, indicators, the money-weighted
-  return (XIRR, without its dates) and the risk figures (concentration, exposure, volatility, drawdown, beta,
-  risk shares: percentages and ratios), and whether a holding is closed (everything sold).
+- "relative" (default): names, tickers, types, currencies, weights, % changes, indicators, the risk figures
+  (concentration, exposure, volatility, drawdown, beta, risk shares: percentages and ratios), and whether a
+  holding is closed (everything sold). Never the money-weighted return: its per-year rate next to the P/L %
+  gives away when a holding was bought.
 - "full": additionally amounts in the reporting currency, quantities, average costs, realized P/L, transactions
-  (buys and sells, under "purchases") with dates and platforms, the return's period (its first and last cash
-  flow dates), holding notes and data checks.
+  (buys and sells, under "purchases") with dates and platforms, the money-weighted return (XIRR) with its
+  period, holding notes and data checks.
 """
 from __future__ import annotations
 
@@ -374,13 +375,13 @@ def _rounded(x):
 
 
 def _mwr(mwr: dict | None, level: str) -> dict | None:
-    """The money-weighted return (XIRR) as the analyst gets it: the rate, and whether it is per year (false: the
-    period's return, under about a year of money invested). Its period starts at the first purchase, a date only
-    full detail shares."""
-    if not mwr:
+    """The money-weighted return (XIRR) as the analyst gets it, at full detail only (owner decision 2026-11-30):
+    for a single buy, the per-year rate next to the P/L % that relative detail shares gives away the purchase
+    date to the day, so leaving out "since" alone would not keep it private. "annualised": false is the period's
+    return (under about a year of money invested)."""
+    if not mwr or level != "full":
         return None
-    keys = ("rate", "annualised", "ongoing", "since", "until") if level == "full" else ("rate", "annualised", "ongoing")
-    return {k: _r(mwr.get(k)) for k in keys if k in mwr}
+    return {k: _r(mwr.get(k)) for k in ("rate", "annualised", "ongoing", "since", "until") if k in mwr}
 
 
 def _risk(snapshot: dict) -> dict:
@@ -425,7 +426,7 @@ def build_context(snapshot: dict, level: str, instrument_id: str | None = None) 
         inst = instruments.get(str(r["id"]), {})
         item["price_divisor"] = _r(float(inst.get("price_divisor") or 1))
         item["closed"] = bool(r.get("closed"))  # everything sold: no weight, no value; says nothing about amounts
-        if r.get("mwr"):
+        if r.get("mwr") and level == "full":
             item["return_mwr"] = _mwr(r["mwr"], level)
         if level == "full":
             notes = _text_or_none(inst.get("notes"))
@@ -460,7 +461,7 @@ def build_context(snapshot: dict, level: str, instrument_id: str | None = None) 
             "holdings": holdings,
             "totals": {**({k: _r(totals.get(k)) for k in ("value_base", "pnl_base", "pnl_pct", "today_base", "today_pct", "realized_base")}
                           if level == "full" else {k: _r(totals.get(k)) for k in ("pnl_pct", "today_pct")}),
-                       "return_mwr": _mwr(totals.get("mwr"), level)},
+                       **({"return_mwr": _mwr(totals.get("mwr"), level)} if level == "full" else {})},
             "risk": _risk(snapshot),
             "currency_exposure": {k: round(v, 4) for k, v in exposure.items()},
             "reporting_currency": snapshot.get("base_currency"),
@@ -620,6 +621,18 @@ def save_turn(conversation_id: str, provider_id: str, question: str, answer: dic
         _purge(conn, now)  # the cap counts this one too
 
 
+def proposal_applied(proposal_id: str) -> bool:
+    """Whether the saved card with this id (ids are random, 12 hex digits) was applied already."""
+    with db.connect() as conn:
+        rows = conn.execute("SELECT messages FROM ai_conversations WHERE messages LIKE ?", (f'%"{proposal_id}"%',)).fetchall()
+    for row in rows:
+        for m in json.loads(row["messages"]):
+            for p in ((m.get("meta") or {}).get("proposals") or []) if m.get("role") == "assistant" else []:
+                if p.get("id") == proposal_id:
+                    return p.get("status") == "applied"
+    return False
+
+
 def set_proposal_status(conversation_id: str, proposal_id: str, status: str, picked_date: str | None = None) -> None:
     """Record what became of a change card (applied, dismissed, adjusted) in its saved answer. KeyError when
     the conversation or the card isn't there (never saved, expired, deleted). `picked_date`: the date the user
@@ -638,8 +651,8 @@ def set_proposal_status(conversation_id: str, proposal_id: str, status: str, pic
         if card.get("status") == "applied" and status != "applied":
             raise ProposalDone("This change was already applied.")
         card["status"] = status
-        if status == "applied" and picked_date and card.get("needs_date"):
-            card["picked_date"] = picked_date
+        if status == "applied" and picked_date and card.get("needs_date") and not card.get("picked_date"):
+            card["picked_date"] = picked_date  # the first: a repeated "applied" doesn't change what was stored
         conn.execute("UPDATE ai_conversations SET messages = ? WHERE id = ?", (json.dumps(messages), conversation_id))
 
 

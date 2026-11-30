@@ -721,8 +721,9 @@ export const endpoints = {
   risk: (range: "1Y" | "3Y") => api.get<RiskReport>(`/api/risk?range=${range}`),
   conversations: () => api.get<ConversationSummary[]>("/api/advisor/conversations"),
   conversation: (id: string) => api.get<SavedConversation>(`/api/advisor/conversations/${encodeURIComponent(id)}`),
-  proposalPreview: (type: ProposalCard["type"], payload: ProposalCard["payload"]) =>
-    api.post<ProposalPreview>("/api/advisor/proposals/preview", { type, payload }),
+  /** `proposalId`: the card's id, so one already applied (another tab) is refused instead of applied again. */
+  proposalPreview: (type: ProposalCard["type"], payload: ProposalCard["payload"], proposalId?: string) =>
+    api.post<ProposalPreview>("/api/advisor/proposals/preview", { type, payload, proposal_id: proposalId ?? null }),
   proposalStatus: (conversationId: string, proposalId: string, status: Exclude<ProposalCard["status"], "pending">, pickedDate?: string) =>
     api.post<{ ok: true }>(`/api/advisor/conversations/${encodeURIComponent(conversationId)}/proposals/${encodeURIComponent(proposalId)}`, {
       status,
