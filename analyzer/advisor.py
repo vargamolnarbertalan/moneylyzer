@@ -560,9 +560,10 @@ def save_turn(conversation_id: str, provider_id: str, question: str, answer: dic
         _purge(conn, now)  # the cap counts this one too
 
 
-def set_proposal_status(conversation_id: str, proposal_id: str, status: str) -> None:
+def set_proposal_status(conversation_id: str, proposal_id: str, status: str, picked_date: str | None = None) -> None:
     """Record what became of a change card (applied, dismissed, adjusted) in its saved answer. KeyError when
-    the conversation or the card isn't there (never saved, expired, deleted)."""
+    the conversation or the card isn't there (never saved, expired, deleted). `picked_date`: the date the user
+    picked on an applied card that needed one, shown on it from then on."""
     if status not in proposals.STATUSES:
         raise ValueError("Unknown status.")
     with db.connect() as conn:
@@ -577,6 +578,8 @@ def set_proposal_status(conversation_id: str, proposal_id: str, status: str) -> 
         if card.get("status") == "applied" and status != "applied":
             raise ProposalDone("This change was already applied.")
         card["status"] = status
+        if status == "applied" and picked_date and card.get("needs_date"):
+            card["picked_date"] = picked_date
         conn.execute("UPDATE ai_conversations SET messages = ? WHERE id = ?", (json.dumps(messages), conversation_id))
 
 

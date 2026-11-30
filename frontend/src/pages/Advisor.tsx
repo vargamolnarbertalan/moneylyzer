@@ -174,14 +174,13 @@ export function AdvisorPage() {
   );
 
   // A change card's outcome: shown at once, and recorded in the saved answer (Recent) when there is one.
-  const setCardStatus = useCallback((messageId: string, cardId: string, status: CardStatus) => {
+  const setCardStatus = useCallback((messageId: string, cardId: string, status: CardStatus, pickedDate?: string) => {
+    const set = (p: ProposalCard): ProposalCard => (p.id === cardId ? { ...p, status, ...(pickedDate ? { picked_date: pickedDate } : {}) } : p);
     setChat((c) => ({
       ...c,
-      messages: c.messages.map((x) =>
-        x.id === messageId && x.meta?.proposals ? { ...x, meta: { ...x.meta, proposals: x.meta.proposals.map((p) => (p.id === cardId ? { ...p, status } : p)) } } : x,
-      ),
+      messages: c.messages.map((x) => (x.id === messageId && x.meta?.proposals ? { ...x, meta: { ...x.meta, proposals: x.meta.proposals.map(set) } } : x)),
     }));
-    endpoints.proposalStatus(chatRef.current.conversationId, cardId, status).catch(() => {}); // not saved (yet): the chat keeps it
+    endpoints.proposalStatus(chatRef.current.conversationId, cardId, status, pickedDate).catch(() => {}); // not saved (yet): the chat keeps it
   }, []);
   // Adjust: the card's text goes after whatever is already typed; the card counts as adjusted once a question
   // carrying that text is sent (a cleared box leaves it open).
@@ -406,7 +405,7 @@ export function AdvisorPage() {
                   ) : null}
                 </div>
               ) : (
-                <Answer m={m} onStatus={(id, status) => setCardStatus(m.id, id, status)} onAdjust={(card) => adjust(m.id, card)} />
+                <Answer m={m} onStatus={(id, status, picked) => setCardStatus(m.id, id, status, picked)} onAdjust={(card) => adjust(m.id, card)} />
               )}
             </Fragment>
           ))}
@@ -582,7 +581,11 @@ function CopyButton({ text }: { text: string }) {
   );
 }
 
-function Answer({ m, onStatus, onAdjust }: { m: ChatMessage; onStatus: (cardId: string, status: CardStatus) => void; onAdjust: (card: ProposalCard) => void }) {
+function Answer({ m, onStatus, onAdjust }: {
+  m: ChatMessage;
+  onStatus: (cardId: string, status: CardStatus, pickedDate?: string) => void;
+  onAdjust: (card: ProposalCard) => void;
+}) {
   const meta = m.meta;
   const sources = (meta?.sources ?? []).map((s) => ({ ...s, href: safeUrl(s.url) })).filter((s) => s.href);
   const shared = meta?.shared;

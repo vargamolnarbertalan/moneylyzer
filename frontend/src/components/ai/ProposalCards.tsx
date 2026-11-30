@@ -26,7 +26,8 @@ async function save(card: ProposalCard, payload: ProposalCard["payload"], apply:
       return;
     }
     case "preferences.update":
-      await endpoints.saveAiSettings({ preferences: payload.changes ?? {} }); // the server merges: only these keys change
+      // what the server built from today's settings (the notes in full); the payload only names the change
+      await endpoints.saveAiSettings({ preferences: apply?.preferences ?? payload.changes ?? {} }); // merged: only these keys change
       return;
     case "settings.base_currency":
       await endpoints.saveSettings(payload.currency as string);
@@ -133,7 +134,7 @@ function DateRow({ card, date, onDate, disabled }: { card: ProposalCard; date: s
 
 function Card({ card, onStatus, onAdjust, onBusy, locked, date, onDate }: {
   card: ProposalCard;
-  onStatus: (id: string, s: CardStatus) => void;
+  onStatus: (id: string, s: CardStatus, pickedDate?: string) => void;
   onAdjust: (card: ProposalCard) => void;
   /** The card's own Apply is running (or done running): "Apply all" waits meanwhile. */
   onBusy: (id: string, on: boolean) => void;
@@ -184,7 +185,7 @@ function Card({ card, onStatus, onAdjust, onBusy, locked, date, onDate }: {
         setConfirming(out.confirm);
       } else {
         acted.current = true;
-        onStatus(card.id, "applied");
+        onStatus(card.id, "applied", card.needs_date ? date : undefined);
       }
     } catch (err) {
       setProblem(errorMessage(err));
@@ -214,7 +215,7 @@ function Card({ card, onStatus, onAdjust, onBusy, locked, date, onDate }: {
           c.date && picking ? (
             <DateRow key={i} card={card} date={date} onDate={(v) => onDate(card.id, v)} disabled={wait} />
           ) : c.date && card.needs_date ? (
-            <Change key={i} c={{ ...c, after: date ?? "picked when applied" }} applied={card.status === "applied"} />
+            <Change key={i} c={{ ...c, after: card.picked_date ?? date ?? "picked when applied" }} applied={card.status === "applied"} />
           ) : (
             <Change key={i} c={c} applied={card.status === "applied"} />
           ),
@@ -288,7 +289,7 @@ const ONE_BY_ONE: ProposalCard["type"][] = ["rules.add", "preferences.update"];
  *  earlier one (units held after) are not compared. */
 function ApplyAll({ cards, onStatus, onRunning, waiting, dates }: {
   cards: ProposalCard[];
-  onStatus: (id: string, s: CardStatus) => void;
+  onStatus: (id: string, s: CardStatus, pickedDate?: string) => void;
   onRunning: (on: boolean) => void;
   /** A card's own Apply is running: starting now would apply that card a second time. */
   waiting: boolean;
@@ -328,7 +329,7 @@ function ApplyAll({ cards, onStatus, onRunning, waiting, dates }: {
           setNote(`Applied ${applied} of ${todo.length}. Stopped at "${card.summary}": ${why}`);
           return;
         }
-        onStatus(card.id, "applied");
+        onStatus(card.id, "applied", card.needs_date ? dates[card.id] : undefined);
         applied += 1;
       }
       setNote(`Applied all ${applied}.`);
@@ -357,7 +358,7 @@ function ApplyAll({ cards, onStatus, onRunning, waiting, dates }: {
 export function ProposalCards({ cards, notes, onStatus, onAdjust }: {
   cards: ProposalCard[];
   notes: string[];
-  onStatus: (id: string, status: CardStatus) => void;
+  onStatus: (id: string, status: CardStatus, pickedDate?: string) => void;
   onAdjust: (card: ProposalCard) => void;
 }) {
   const [running, setRunning] = useState(false);

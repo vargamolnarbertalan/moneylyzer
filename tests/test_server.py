@@ -207,6 +207,19 @@ class ApiTests(unittest.TestCase):
                          (400, "CSV line 2: C has transactions: its currency and price divisor cannot change."))
         self.assertEqual(upload("instrument_id,name,asset_type,currency\nC,C renamed,etf,EUR\n").json(), {"imported": 1})
 
+    def test_the_picked_date_stays_with_an_applied_card(self):
+        self.setup_account()
+        from analyzer import advisor
+        cards = [{"id": "0123456789ab", "status": "pending", "needs_date": True}, {"id": "ba9876543210", "status": "pending"}]
+        advisor.save_turn("conv-date-1", "claude-login", "q", {"text": "t", "model": "m", "sources": [], "proposals": cards})
+        base = "/api/advisor/conversations/conv-date-1/proposals/"
+        r = self.client.post(base + "0123456789ab", headers=H, json={"status": "applied", "picked_date": "2026-01-02"})
+        self.assertEqual(r.json(), {"ok": True})
+        self.client.post(base + "ba9876543210", headers=H, json={"status": "applied", "picked_date": "2026-01-02"})
+        self.assertEqual(self.client.post(base + "ba9876543210", headers=H, json={"status": "applied", "picked_date": "2.1."}).status_code, 422)
+        saved = self.client.get("/api/advisor/conversations/conv-date-1").json()["messages"][1]["meta"]["proposals"]
+        self.assertEqual([p.get("picked_date") for p in saved], ["2026-01-02", None])  # only a card that needed a date
+
     def test_a_failed_card_check_costs_only_the_cards(self):
         self.setup_account()
         nl = chr(10)
