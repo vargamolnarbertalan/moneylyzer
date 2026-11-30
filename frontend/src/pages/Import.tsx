@@ -134,14 +134,17 @@ export function ImportPage() {
             (r.skipped_duplicates > 0 ? `, skipped ${plural(r.skipped_duplicates, "duplicate", "duplicates")}.` : ".")
           }
         />
-        <ImportCard<{ imported: number }>
+        <ImportCard<{ imported: number; kept_yahoo?: number }>
           step={3}
           title="Price history CSV"
-          blurb="Daily closing prices for holdings that cannot be fetched automatically."
+          blurb="Daily closing prices for holdings that cannot be fetched automatically, or for dates before Yahoo's history. On a date Yahoo Finance has a close for, Yahoo's is kept (it is adjusted for splits and dividends)."
           endpoint="/api/import/prices"
           template="/api/templates/prices.csv"
           header="instrument_id,date,close,currency"
-          describe={(r) => `Imported ${plural(r.imported, "price", "prices")}.`}
+          describe={(r) =>
+            `Imported ${plural(r.imported, "price", "prices")}` +
+            (r.kept_yahoo ? `; kept Yahoo's close on ${plural(r.kept_yahoo, "date", "dates")} it already covers.` : ".")
+          }
         />
       </div>
     </div>

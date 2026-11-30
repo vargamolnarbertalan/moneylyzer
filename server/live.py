@@ -52,7 +52,10 @@ BENCH_BACKFILL_DAYS = 1132  # a stored benchmark starting later than ~3.1 years 
 READJUST_TOLERANCE = 0.001  # a stored past close differing more than 0.1% from Yahoo's: history re-adjusted
 MONTH_COVERS = pd.Timedelta(days=20)  # a one-month download only closes a gap shorter than this; older: in full
 YAHOO = "Yahoo Finance via yfinance"
-IMPORTED = "CSV import"  # prices the owner imported are theirs: Yahoo fills the other days, never replaces them
+# Closes the owner imported. Yahoo wins on the dates it covers (owner decision 2026-11-30): its closes are
+# adjusted for splits and dividends, and an imported close on another scale between them shows a fake jump (a
+# -90% day). Imported closes fill only the dates Yahoo has none for (older history, a fund it doesn't list).
+IMPORTED = "CSV import"
 
 
 def _yahoo_prices(instrument_id: str, since: str | None = None) -> pd.DataFrame:
@@ -61,10 +64,11 @@ def _yahoo_prices(instrument_id: str, since: str | None = None) -> pd.DataFrame:
 
 
 def full_period(instrument_id: str) -> tuple[str, str | None]:
-    """The shortest Yahoo period that reaches back to the oldest stored Yahoo close (a repair that stops at
-    5 years would leave older ones on the old scale), and that date: a repair keeps only rows from it on, so
-    the stored history doesn't grow backwards with every start (5y, then 10y, then the whole listing)."""
-    stored = _yahoo_prices(instrument_id)
+    """The shortest Yahoo period that reaches back to the oldest stored close, Yahoo's or imported (a repair that
+    stops at 5 years would leave older ones on the old scale, and Yahoo replaces imported closes on its dates),
+    and that date: a repair keeps only rows from it on, so the stored history doesn't grow backwards with every
+    start (5y, then 10y, then the whole listing)."""
+    stored = db.get_prices(instrument_id)
     if stored.empty:
         return "5y", None
     oldest = pd.Timestamp(stored["date"].min()).date().isoformat()
@@ -75,14 +79,6 @@ def full_period(instrument_id: str) -> tuple[str, str | None]:
 def newest_yahoo(instrument_id: str) -> str | None:
     stored = _yahoo_prices(instrument_id)
     return None if stored.empty else pd.Timestamp(stored["date"].max()).date().isoformat()
-
-
-def without_imported(instrument_id: str, frame: pd.DataFrame) -> pd.DataFrame:
-    stored = db.get_prices(instrument_id)
-    if stored.empty or frame.empty:
-        return frame
-    mine = {pd.Timestamp(d).date().isoformat() for d in stored.loc[stored["source"] == IMPORTED, "date"]}
-    return frame[[pd.Timestamp(d).date().isoformat() not in mine for d in frame["date"]]] if mine else frame
 
 
 def readjusted(instrument_id: str, frame: pd.DataFrame) -> bool:
@@ -348,8 +344,9 @@ class LiveHub:
                 if full and oldest:
                     frame = frame[[pd.Timestamp(d).date().isoformat() >= oldest for d in frame["date"]]]
                 # a full download replaces every Yahoo close in its range (another listing's, an older
-                # adjustment's); imported ones stay
-                db.save_prices(ident, without_imported(ident, frame), YAHOO, replace_except=IMPORTED if full else None)
+                # adjustment's); on the dates it has, Yahoo's close also replaces an imported one (see IMPORTED),
+                # and imported closes on the other dates stay
+                db.save_prices(ident, frame, YAHOO, replace_except=IMPORTED if full else None)
                 self._daily_done[key] = today
                 if full:
                     self._daily_full.add(ident)

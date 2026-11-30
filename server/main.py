@@ -32,7 +32,7 @@ from analyzer.market import COMMON_CURRENCIES, CURRENCY_RE, download_intraday, f
 from analyzer.portfolio import is_yahoo_symbol
 from analyzer.validation import ASSET_TYPE_CODES, HOLDINGS_HEADER, LOTS_HEADER, validate_holdings, validate_lots
 from server import __version__, auth, claude_login
-from server.live import LIVE_CHOICES, clean, hub
+from server.live import IMPORTED, LIVE_CHOICES, YAHOO, clean, hub
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("lia")
@@ -713,15 +713,22 @@ async def import_prices(file: UploadFile = File(...), user: str = Depends(auth.r
     if "currency" not in frame.columns:
         frame["currency"] = None
     frame["currency"] = frame["currency"].replace("", None)
-    total = 0
+    total = kept = 0
     try:
         frame["close"] = pd.to_numeric(frame["close"].str.replace(",", ".", regex=False), errors="raise")
         for iid, group in frame.groupby(frame["instrument_id"].str.strip()):
-            total += db.save_prices(iid, group[["date", "close", "currency"]], "CSV import")
+            # Yahoo wins on the dates it covers (server/live.py, IMPORTED): its adjusted close stays
+            stored = db.get_prices(iid)
+            yahoo = ({d.date().isoformat() for d in stored.loc[stored["source"] == YAHOO, "date"]}
+                     if not stored.empty else set())
+            days = pd.to_datetime(group["date"], errors="raise").dt.date.astype(str)
+            fresh = group[~days.isin(yahoo).to_numpy()]
+            kept += len(group) - len(fresh)
+            total += db.save_prices(iid, fresh[["date", "close", "currency"]], IMPORTED)
     except Exception as exc:
         raise HTTPException(400, f"Could not import prices: {exc}") from None
     await hub.recompute()
-    return {"imported": total}
+    return {"imported": total, "kept_yahoo": kept}
 
 
 TEMPLATES = {
