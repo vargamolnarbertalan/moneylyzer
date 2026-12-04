@@ -1,5 +1,8 @@
 # Changelog
 
+## Unreleased
+- Holdings page and holding page: each holding gets the same coloured initials chip the Overview list already showed, in the colour it has in the allocation pie, so a holding is easy to spot across pages. Chips show up to four characters of the holding's ID: its first part (`VWCE.DE` → VWCE, `OTP_BANK` → OTP, where it used to show "OTP_"), or its letters joined when the first part is a single letter (`S&P500` → SP50, `E.ON` → EON). Moneylyzer deliberately fetches no company logos: a logo lookup would tell an outside service which holdings you have.
+
 ## 1.2.0
 - AI analyst: it also sees the Risk page's figures (concentration, exposure, last-year volatility, drawdown, worst day and month, beta, each holding's share of the risk) at both detail levels, and, at full detail only, the money-weighted return (XIRR) of each holding and of the portfolio. Not at relative detail: its per-year rate next to the P/L % would give away when a holding was bought.
 - AI change cards: a notes card can no longer bring back text you cut from your notes, and a card applied with a date you picked still shows that date after a reload.

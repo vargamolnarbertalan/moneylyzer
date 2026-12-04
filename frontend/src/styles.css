@@ -1332,7 +1332,9 @@ a.link-btn {
   outline: 2px solid var(--accent2);
   outline-offset: -2px;
 }
-.dt-rows .ic {
+/* A holding's initials chip (HoldingChip): Overview list, Holding page header; .ic-sm in the Holdings table. */
+.ic {
+  flex: none;
   width: 36px;
   height: 36px;
   border-radius: calc(var(--r) * 0.45);
@@ -1341,6 +1343,20 @@ a.link-btn {
   font: 700 11px var(--font);
   color: var(--ink);
   overflow: hidden;
+}
+.ic-sm {
+  display: inline-grid;
+  width: 32px;
+  height: 32px;
+  border-radius: calc(var(--r) * 0.4);
+  font-size: 9px; /* four capitals ("VWCE") fit with room to spare */
+  vertical-align: middle;
+  margin-right: 10px;
+}
+/* Holdings table: chip, name and badge in one row, so a long name wraps beside the chip, not under it. */
+.dt-hold .c-name .row-link {
+  display: inline-flex;
+  align-items: center;
 }
 .dt-rows .nm {
   display: block;
@@ -2017,11 +2033,12 @@ input:-webkit-autofill {
   display: flex;
   flex-wrap: wrap;
   gap: 10px 16px;
-  align-items: flex-end;
+  align-items: center; /* the chip, the one-line sub title and the source badge share a centre line */
   margin-bottom: var(--gap);
 }
+/* Grows to push the source badge right, and wraps its own text rather than leaving the chip alone on a row. */
 .dhead .t {
-  margin-right: auto;
+  flex: 1 1 12rem;
   min-width: 0;
 }
 .dhead h2 {

@@ -7,6 +7,7 @@ import { Tween } from "../components/Tween";
 import { AiMark } from "../components/AiMark";
 import { Card, CardHeader } from "../components/Card";
 import { Explain } from "../components/Explain";
+import { HoldingChip } from "../components/HoldingChip";
 import { ArrowLeft } from "lucide-react";
 import { MetricsCard, ScenariosCard } from "../components/Metrics";
 import { Pill } from "../components/Pill";
@@ -86,6 +87,7 @@ export function HoldingPage({ id }: { id: string }) {
     <>
       <BackLink />
       <div className="dhead">
+        <HoldingChip id={inst.instrument_id} />
         <div className="t">
           <div className="sub">
             {[inst.instrument_id, typeLabel(inst.asset_type), inst.currency, inst.market_symbol].filter(Boolean).join(" · ")}
