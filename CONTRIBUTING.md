@@ -38,14 +38,14 @@ Anthropic separately and is downloaded by each user at build time.
 
 ## CI
 
-One workflow (`.github/workflows/ci.yml`) runs backend tests and the frontend typecheck/build on pull
+One workflow (`.github/workflows/ci.yml`) runs backend tests and the frontend typecheck, tests and build on pull
 requests to `main` and `develop` only. Please don't add scheduled, per-push or Docker-publishing jobs.
 
 ## Before opening a PR
 
 ```bash
 python -m unittest discover -s tests
-cd frontend && npm run typecheck && npm run build
+cd frontend && npm run typecheck && npm test && npm run build
 ```
 
 Never commit personal data: no real holdings in tests or screenshots (use made-up numbers), no

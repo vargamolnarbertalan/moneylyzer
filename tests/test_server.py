@@ -572,10 +572,18 @@ class ApiTests(unittest.TestCase):
         # signed out, the larger limits do not apply: no megabytes parsed before the login check
         self.client.cookies.clear()
         self.assertEqual(self.client.post("/api/advisor/ask", content=ask, headers=raw).status_code, 413)
+        # nor with a made-up session cookie: the name alone is not a session
+        forged = {**raw, "Cookie": "lia_session=made-up"}
+        self.assertEqual(self.client.post("/api/advisor/ask", content=ask, headers=forged).status_code, 413)
         # normal requests are untouched (signed in again)
         r = self.client.post("/api/auth/login", json={"username": "owner", "password": "correct horse 1"}, headers=H)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(self.client.patch("/api/prefs", json={"theme": "light"}, headers=H).status_code, 200)
+        # an odd cookie another app on this host set doesn't hide the session from the larger limits
+        session = self.client.cookies.get("lia_session")
+        odd = {**raw, "Cookie": f'theme=dark mode; a=b"c; lia_session={session}'}
+        self.client.cookies.clear()
+        self.assertEqual(self.client.post("/api/advisor/ask", content=ask, headers=odd).status_code, 422)
 
     def test_a_conversation_at_another_sharing_level_is_refused(self):
         self.setup_account()

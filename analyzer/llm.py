@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ipaddress
 import json
 import logging
 import os
@@ -124,8 +125,44 @@ def validate(p: Provider) -> None:
     check_base_url(p.kind, p.base_url)
 
 
+# Cloud metadata services: the server itself (a VPS) would answer them, with its credentials. Never a model.
+_METADATA_HOSTS = {"metadata.google.internal", "metadata", "100.100.100.200", "fd00:ec2::254"}
+
+
+def _is_metadata_host(host: str) -> bool:
+    """By name or literal address, in the spellings an http client still connects to (a trailing dot, an
+    IPv4-mapped IPv6 address, one decimal or hex number). A name that resolves there is not caught: plain
+    http is refused for non-local hosts anyway, and metadata services don't speak https."""
+    name = host.lower().rstrip(".")
+    if name in _METADATA_HOSTS:
+        return True
+    try:
+        if re.fullmatch(r"\d{1,10}|0x[0-9a-f]{1,8}", name):
+            addr = ipaddress.ip_address(int(name, 0))
+        else:
+            addr = ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    # 169.254.0.0/16 and fe80::/10 (AWS, Azure, GCP...)
+    return addr.is_link_local or str(addr) in _METADATA_HOSTS
+
+
 def check_base_url(kind: str, base_url: str) -> None:
-    """Where a key may be sent: https, or plain http only to a local/LAN server."""
+    """Where a key may be sent: https, or plain http only to a local/LAN server. Only an address: no
+    credentials, query or fragment, which would reshape the request the app builds on it (".../json?x=" turns
+    "/models" into a query; "#" drops "/chat/completions"), and never a cloud metadata service."""
+    if base_url:
+        try:
+            parsed = urllib.parse.urlparse(base_url)
+        except ValueError:
+            raise LLMError("That base URL is not valid.") from None
+        if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment \
+                or "?" in base_url or "#" in base_url:
+            raise LLMError("Enter only the base URL, without a user name, ? or #, e.g. https://api.openai.com/v1")
+        if parsed.hostname and _is_metadata_host(parsed.hostname):
+            raise LLMError("That address belongs to the server's cloud metadata service, not an AI provider.")
     if kind == "openai_compat":
         try:
             url = urllib.parse.urlparse(base_url)
@@ -358,6 +395,10 @@ class _ImagesRefused(Exception):
     pass
 
 
+MAX_ANSWER_BYTES = 8_000_000  # a long answer is ~100 KB; reasoning models' extra fields stay far below this
+MAX_ERROR_BYTES = 64_000
+
+
 def _openai_call(p: Provider, system: str, messages: list[dict], parts: list[Part]) -> dict:
     key = secrets_store.get(p.secret_name)
     headers = {"Content-Type": "application/json", "User-Agent": "moneylyzer"}
@@ -379,9 +420,12 @@ def _openai_call(p: Provider, system: str, messages: list[dict], parts: list[Par
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with _opener.open(request, timeout=TIMEOUT_SECONDS) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
+            raw = resp.read(MAX_ANSWER_BYTES + 1)  # a hostile or broken server could send gigabytes
+        if len(raw) > MAX_ANSWER_BYTES:
+            raise LLMError(f"The answer from {p.base_url} is larger than {MAX_ANSWER_BYTES // 1_000_000} MB; not read.")
+        data = json.loads(raw.decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
-        detail = _error_message(exc.read().decode("utf-8", "replace"))
+        detail = _error_message(exc.read(MAX_ERROR_BYTES).decode("utf-8", "replace"))
         if exc.code in (400, 401, 403) and re.search(r"api.?key|auth", detail, re.I):
             raise LLMError(f"The provider rejected the API key ({exc.code}): {detail}") from None
         if images and exc.code in (400, 415, 422):

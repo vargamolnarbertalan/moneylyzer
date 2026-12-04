@@ -5,6 +5,7 @@ import { Alert } from "../components/Alert";
 import { Card, CardHeader } from "../components/Card";
 import { BlockSkeleton } from "../components/Skeleton";
 import { AddHoldingWizard } from "../components/AddHoldingWizard";
+import { HoldingChip } from "../components/HoldingChip";
 import { OldHoldings } from "../components/OldHoldings";
 import { Select } from "../components/Select";
 import { DataTable, type Column, type PhoneSortOption } from "../components/DataTable";
@@ -180,6 +181,7 @@ export function HoldingsPage() {
       link: true,
       cell: (i) => (
         <>
+          <HoldingChip id={i.instrument_id} size="sm" />
           <span className="name-link">{i.name}</span>
           {/* everything bought has been sold: kept for its realized P/L, out of the portfolio's value */}
           {rowsById.get(i.instrument_id)?.closed && (

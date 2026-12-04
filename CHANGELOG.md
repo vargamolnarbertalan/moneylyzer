@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.3.0
+- Cloudflare Access: with `LIA_CF_ACCESS_TEAM_DOMAIN` and `LIA_CF_ACCESS_AUD` set, the server refuses every request (API, live stream and UI) that doesn't carry a valid Access token for that application, so reaching the server by its IP address or an open port skips nothing. The sign-in cookie is then Secure, HTTPS is enforced (HSTS), and failed sign-ins are counted per visitor rather than per tunnel. Setting one of the two without the other refuses to start. Step by step: docs/deploy-vps.md.
+- The one-time setup code is 16 characters (64 bits) instead of 8. Behind Cloudflare Access, wrong codes are limited to 5 per visitor every 5 minutes, like wrong passwords.
+- `docker-compose.yml` takes `LIA_BIND`, `LIA_CF_ACCESS_TEAM_DOMAIN` and `LIA_CF_ACCESS_AUD` from a `.env` file, so a VPS setup needs no edits to the file and `git pull` keeps working. `LIA_BIND=127.0.0.1` keeps the port to the machine. The default publishes it on IPv4 only (`0.0.0.0`).
+- AI models: a model with a saved API key can't be moved to another address or provider type without typing its key again, so the key only goes where it was saved for. Base URLs can't hold a user name, `?` or `#`, or point at a cloud metadata address, and an OpenAI-compatible answer over 8 MB is refused instead of read whole.
+- Uploads and AI questions over 1 MB need a valid session, not just a cookie with the session's name.
+- Holdings page and holding page: each holding gets the same coloured initials chip the Overview list already showed, in the colour it has in the allocation pie, so a holding is easy to spot across pages. Chips show up to four characters of the holding's ID: its first part (`VWCE.DE` → VWCE, `OTP_BANK` → OTP, where it used to show "OTP_"), or its letters joined when the first part is a single letter (`S&P500` → SP50, `E.ON` → EON). Moneylyzer deliberately fetches no company logos: a logo lookup would tell an outside service which holdings you have.
+
 ## 1.2.0
 - AI analyst: it also sees the Risk page's figures (concentration, exposure, last-year volatility, drawdown, worst day and month, beta, each holding's share of the risk) at both detail levels, and, at full detail only, the money-weighted return (XIRR) of each holding and of the portfolio. Not at relative detail: its per-year rate next to the P/L % would give away when a holding was bought.
 - AI change cards: a notes card can no longer bring back text you cut from your notes, and a card applied with a date you picked still shows that date after a reload.

@@ -22,6 +22,7 @@ from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
+from starlette.requests import cookie_parser
 
 from analyzer import advisor, attachments, db, llm, prefs, proposals, research, symbols
 from analyzer.persona import MAX_RULE_CHARS, MAX_RULES
@@ -31,14 +32,18 @@ from analyzer.risk import risk_report
 from analyzer.market import COMMON_CURRENCIES, CURRENCY_RE, download_intraday, fx_symbol, live_quote, search_instruments
 from analyzer.portfolio import is_yahoo_symbol
 from analyzer.validation import ASSET_TYPE_CODES, HOLDINGS_HEADER, LOTS_HEADER, validate_holdings, validate_lots
-from server import __version__, auth, claude_login
+from server import __version__, access, auth, claude_login
 from server.live import IMPORTED, LIVE_CHOICES, YAHOO, clean, hub
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("lia")
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_DIR = Path(os.environ.get("LIA_STATIC_DIR") or ROOT / "frontend" / "dist")
-COOKIE_SECURE = os.environ.get("LIA_COOKIE_SECURE") == "1"
+_ACCESS_CONFIG = access.config_from_env(os.environ)
+# Cloudflare Access in front (server/access.py): every request needs its token. None = not configured.
+ACCESS = access.Guard(_ACCESS_CONFIG, access.KeyCache(_ACCESS_CONFIG)) if _ACCESS_CONFIG else None
+# Access always serves over HTTPS, so its cookie is Secure too, without a second setting to forget.
+COOKIE_SECURE = os.environ.get("LIA_COOKIE_SECURE") == "1" or ACCESS is not None
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 # Request body limits (BodyLimit below), picked by path, never from a client header. Most bodies are small
 # JSON; an AI question carries up to 24 earlier messages, whose answers can be long; CSV uploads are
@@ -66,15 +71,22 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Moneylyzer", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
+def _signed_in(headers: dict) -> bool:
+    """A live session, not just a cookie with the right name: FastAPI reads and parses the body before the
+    route's login check runs, so a made-up cookie must not buy the larger limits."""
+    # Starlette's own lenient parser, as the route's check uses: one odd cookie set by another app on this
+    # host must not hide the session (http.cookies drops the whole header then).
+    token = cookie_parser(headers.get(b"cookie", b"").decode("latin-1")).get(auth.COOKIE)
+    return bool(token) and auth.session_user(token) is not None
+
+
 def _body_limit(path: str, headers: dict) -> int:
-    """The larger limits also need a session cookie: those routes refuse anyone without one anyway, and an
+    """The larger limits also need a session: those routes refuse anyone without one anyway, and an
     anonymous client must not make the server parse megabytes before the login check runs."""
-    signed_in = f"{auth.COOKIE}=".encode() in headers.get(b"cookie", b"")
-    if signed_in and path.startswith("/api/import/"):
-        return MAX_MULTIPART_BODY
-    if signed_in and path == "/api/advisor/ask":
-        return MAX_ASK_BODY
-    return MAX_JSON_BODY
+    big = path.startswith("/api/import/") or path == "/api/advisor/ask"
+    if not big or not _signed_in(headers):
+        return MAX_JSON_BODY
+    return MAX_MULTIPART_BODY if path.startswith("/api/import/") else MAX_ASK_BODY
 
 
 class BodyLimit:
@@ -141,6 +153,28 @@ app.add_middleware(BodyLimit)  # added before security_headers, so its 413 gets 
 
 
 @app.middleware("http")
+async def access_gate(request: Request, call_next):
+    """With Cloudflare Access configured, nothing is served without a valid Access token (the API, the live
+    stream and the UI alike), before any body is read. /api/health stays open for the container's own
+    healthcheck; it says nothing but {"ok": true}. Added after BodyLimit and before security_headers, so it
+    runs outside the body limit and its refusals still get the security headers."""
+    if ACCESS is None or request.url.path == "/api/health":
+        return await call_next(request)
+    guard = ACCESS
+    try:
+        await asyncio.to_thread(guard.check, request.headers.get(access.HEADER))
+    except access.KeysUnavailable:
+        return JSONResponse({"detail": "Cloudflare Access could not be checked. Try again in a minute."}, status_code=503)
+    except Exception as exc:  # AccessError, or anything a hostile token provokes: refused, one log line, no trace
+        reason = str(exc) if isinstance(exc, access.AccessError) else type(exc).__name__
+        log.warning("refused a request without a valid Cloudflare Access token (%s): %s %s",
+                    reason, request.method, request.url.path)
+        return JSONResponse({"detail": "Open Moneylyzer through its Cloudflare Access address."}, status_code=403)
+    request.state.access_verified = True
+    return await call_next(request)
+
+
+@app.middleware("http")
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["Content-Security-Policy"] = (
@@ -150,6 +184,10 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Frame-Options"] = "DENY"
+    # Only behind Access, which owns its whole hostname. Behind another proxy (LIA_COOKIE_SECURE alone) the
+    # host may also serve plain-http apps on other ports, which HSTS would break for a year (it ignores ports).
+    if ACCESS is not None:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -209,7 +247,10 @@ def auth_state(request: Request):
 
 @app.post("/api/auth/setup", dependencies=[Depends(auth.require_csrf)])
 def auth_setup(body: SetupBody, request: Request, response: Response):
-    auth.setup(body.username, body.password, body.code)
+    # wrong codes are counted per visitor only where the visitor is known (Access): behind another proxy every
+    # client shares one address, and a stranger's guesses would lock the owner out of setup
+    visitor = auth.client_ip(request) if getattr(request.state, "access_verified", False) else None
+    auth.setup(body.username, body.password, body.code, visitor)
     code = (body.base_currency or "").strip().upper()
     if code in COMMON_CURRENCIES and db.get_setting("base_currency") is None:
         db.set_setting("base_currency", code)
@@ -884,12 +925,9 @@ def ai_models(body: ModelListBody, user: str = Depends(auth.require_user)):
 @app.post("/api/ai/providers")
 def ai_provider_save(body: ProviderBody, user: str = Depends(auth.require_user)):
     try:
-        pid = advisor.save_provider(body.model_dump(exclude={"api_key", "clear_key"}), body.api_key)
+        pid = advisor.save_provider(body.model_dump(exclude={"api_key", "clear_key"}), body.api_key, bool(body.clear_key))
     except (llm.LLMError, ValueError, KeyError) as exc:
         raise HTTPException(400, str(exc)) from None
-    if body.clear_key:
-        from analyzer import secrets_store
-        secrets_store.delete(f"provider:{pid}")
     return {"id": pid}
 
 

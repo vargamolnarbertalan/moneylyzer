@@ -67,6 +67,43 @@ class EffortTests(TempDb):
         self.assertEqual(advisor.get_provider("claude-login").effort, "high")
 
 
+class BaseUrlTests(unittest.TestCase):
+    """Where a provider's requests (and its key) may go: a base URL, nothing that reshapes the request."""
+
+    def test_ordinary_addresses_are_accepted(self):
+        for url in ("https://api.openai.com/v1", "https://openrouter.ai/api/v1/", "http://host.docker.internal:11434/v1",
+                    "http://192.168.1.20:1234/v1", "http://localhost:8000/v1"):
+            llm.check_base_url("openai_compat", url)
+
+    def test_query_fragment_and_credentials_are_refused(self):
+        for url in ("http://host.docker.internal:2375/containers/json?x=", "https://api.example.com/v1#",
+                    "https://api.example.com/v1#/x", "https://user:pw@api.example.com/v1", "https://api.example.com/v1?a=b"):
+            with self.subTest(url), self.assertRaises(llm.LLMError):
+                llm.check_base_url("openai_compat", url)
+        with self.assertRaises(llm.LLMError):
+            llm.check_base_url("anthropic", "https://api.anthropic.com/?x=1")
+
+    def test_cloud_metadata_addresses_are_refused(self):
+        for url in ("https://169.254.169.254/v1", "http://169.254.169.254/latest", "https://[fe80::1]/v1",
+                    "https://metadata.google.internal/v1", "https://[fd00:ec2::254]/v1", "https://100.100.100.200/v1",
+                    # other spellings of 169.254.169.254 that clients still connect to
+                    "https://169.254.169.254./v1", "https://[::ffff:169.254.169.254]/v1", "https://2852039166/v1",
+                    "https://0xa9fea9fe/v1", "https://metadata.google.internal./v1"):
+            with self.subTest(url), self.assertRaises(llm.LLMError):
+                llm.check_base_url("openai_compat", url)
+
+
+class ResponseSizeTests(TempDb):
+    def test_an_oversized_answer_is_refused_not_read_whole(self):
+        p = llm.Provider(id="x", name="x", kind="openai_compat", model="m", base_url="https://api.example.com/v1")
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = resp
+        resp.read.side_effect = lambda n=-1: b"x" * (n if n and n > 0 else 50_000_000)
+        with mock.patch.object(llm._opener, "open", return_value=resp), self.assertRaises(llm.LLMError):
+            llm.complete(p, "SYS", [{"role": "user", "content": "q"}])
+        self.assertTrue(all(c.args and c.args[0] > 0 for c in resp.read.call_args_list))  # always a bounded read
+
+
 class _FakeModels(BaseHTTPRequestHandler):
     seen: dict = {}
     status = 200

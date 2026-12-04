@@ -68,9 +68,13 @@ Stop: `docker compose down` (your data is kept). Update: `git pull`, then `docke
 The compose file publishes port 8080 on your network, so on the same Wi-Fi open
 `http://<this computer's IP>:8080`. If your firewall asks, allow Docker for **private** networks only.
 Everyone on that network can reach the sign-in page, so use a strong password. Traffic is plain HTTP
-inside your home network; don't expose the port to the internet (put it behind an HTTPS reverse proxy
-and set `LIA_COOKIE_SECURE=1` if you need remote access). For this-computer-only access change the
-port line to `"127.0.0.1:8080:8080"`.
+inside your home network; don't expose the port to the internet. For this-computer-only access put
+`LIA_BIND=127.0.0.1` in a `.env` file next to `docker-compose.yml`.
+
+### On a VPS, from anywhere
+
+Run it behind Cloudflare Access with a Cloudflare Tunnel: no open port, and the server refuses every
+request that doesn't carry a valid Access token. Step by step: [docs/deploy-vps.md](docs/deploy-vps.md).
 
 ## Importing CSV files
 
@@ -125,7 +129,9 @@ Set these under `environment:` in `docker-compose.yml`:
 | Variable | Default | What it does |
 |---|---|---|
 | `LIA_DONATE_URL` | the author's link | Empty hides the "Buy me a coffee" button |
-| `LIA_COOKIE_SECURE` | off | `1` behind an HTTPS reverse proxy |
+| `LIA_COOKIE_SECURE` | off | `1` behind an HTTPS reverse proxy (automatic with Cloudflare Access) |
+| `LIA_CF_ACCESS_TEAM_DOMAIN`, `LIA_CF_ACCESS_AUD` (in `.env`) | off | Set both to serve only requests that carry a valid Cloudflare Access token, with HSTS ([docs/deploy-vps.md](docs/deploy-vps.md)); one without the other refuses to start |
+| `LIA_BIND` (in `.env`) | `0.0.0.0` | Address the port is published on; `127.0.0.1` keeps it to this computer |
 | `LIA_LIVE_SECONDS` | `60` | How often live prices are fetched (seconds, rounded to 15/30/60/120/300/900) until a choice is saved in Settings |
 
 ## Development

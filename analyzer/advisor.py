@@ -26,7 +26,7 @@ import pandas as pd
 
 from analyzer import attachments, db, proposals, research, risk, secrets_store, symbols
 from analyzer.engine import analyze_history
-from analyzer.llm import Provider, applied_effort, complete, takes_effort, validate
+from analyzer.llm import LLMError, Provider, applied_effort, complete, takes_effort, validate
 from analyzer.persona import DEFAULT_PERSONA, compose_system_prompt, normalize_preferences, normalize_rules
 
 BUILTIN_ID = "claude-login"
@@ -122,7 +122,11 @@ def get_provider(provider_id: str | None) -> Provider:
     return _row_to_provider(row)
 
 
-def save_provider(data: dict, api_key: str | None) -> str:
+def _same_place(a: Provider, b: Provider) -> bool:
+    return a.kind == b.kind and a.base_url.rstrip("/").lower() == b.base_url.rstrip("/").lower()
+
+
+def save_provider(data: dict, api_key: str | None, clear_key: bool = False) -> str:
     pid = data.get("id") or uuid.uuid4().hex[:12]
     if pid == BUILTIN_ID:
         data = {**data, "kind": "claude_code", "base_url": ""}  # the built-in route can change model/settings only
@@ -131,6 +135,17 @@ def save_provider(data: dict, api_key: str | None) -> str:
                  data_level="relative", web_research=bool(data.get("web_research")),
                  effort=data.get("effort", "high"))
     validate(p)
+    # A saved key only ever goes where it was saved for: moving a model with a key to another address (or
+    # provider type) needs its key typed again, so a hijacked session can't redirect keys it never sees.
+    if not api_key and not clear_key and secrets_store.get(p.secret_name):
+        try:
+            before = get_provider(pid)
+        except KeyError:
+            before = None
+        if before is not None and not _same_place(before, p):
+            raise LLMError("Enter the API key again: a saved key is only sent to the address it was saved for.")
+    if clear_key:
+        secrets_store.delete(p.secret_name)
     with db.connect() as conn:
         conn.execute(
             "INSERT INTO ai_providers(id, name, kind, model, base_url, data_level, web_research, effort) "

@@ -6,8 +6,11 @@ Include steps to reproduce and the version (`server/__init__.py`). Only the late
 
 Deployment guidance:
 
-- Run it on your own machine or home network only. Do not expose port 8080 to the internet; it serves
-  plain HTTP. Use a VPN or a reverse proxy with TLS if you need remote access, and set `LIA_COOKIE_SECURE=1`.
-- The first account is created with a one-time setup code printed in the container log.
+- Never expose port 8080 to the internet; it serves plain HTTP. For remote access use a VPN, or
+  Cloudflare Access with a Cloudflare Tunnel and the server-side token check
+  ([docs/deploy-vps.md](docs/deploy-vps.md)). Behind any other HTTPS reverse proxy set `LIA_COOKIE_SECURE=1`.
+- The first account is created with a one-time setup code (64 bits) printed in the container log.
+  Wrong passwords are limited to 5 per address every 5 minutes. Wrong setup codes are limited the
+  same way behind Cloudflare Access, where the visitor's real address is known.
 - Your data, app account and Claude login live in the `lia-data` Docker volume; back it up and protect it
   like any other financial record.
