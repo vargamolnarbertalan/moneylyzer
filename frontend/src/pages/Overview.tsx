@@ -15,7 +15,7 @@ import { Segmented } from "../components/Segmented";
 import { OverviewSkeleton, Skeleton } from "../components/Skeleton";
 import { Sparkline } from "../components/Sparkline";
 import { Treemap } from "../components/Treemap";
-import { chipColor, chipText } from "../chip";
+import { HoldingChip } from "../components/HoldingChip";
 import { DASH, asOfLabel, axisFormatter, isNum, localISODate, money, mwrBasis, plainPct, priceWithCcy, qty, signClass, signedMoney, typeLabel } from "../format";
 import { useResource, useTitle } from "../hooks";
 import { usePref } from "../prefs";
@@ -413,9 +413,7 @@ function makeColumns(base: string): readonly Column<Row>[] {
       hideHeader: true,
       className: "c-ic",
       cell: (r) => (
-        <span className="ic" style={{ background: chipColor(r.id) }} aria-hidden="true">
-          {chipText(r.id)}
-        </span>
+        <HoldingChip id={r.id} />
       ),
     },
     {
