@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.3.0
 - Cloudflare Access: with `LIA_CF_ACCESS_TEAM_DOMAIN` and `LIA_CF_ACCESS_AUD` set, the server refuses every request (API, live stream and UI) that doesn't carry a valid Access token for that application, so reaching the server by its IP address or an open port skips nothing. The sign-in cookie is then Secure, HTTPS is enforced (HSTS), and failed sign-ins are counted per visitor rather than per tunnel. Setting one of the two without the other refuses to start. Step by step: docs/deploy-vps.md.
 - The one-time setup code is 16 characters (64 bits) instead of 8. Behind Cloudflare Access, wrong codes are limited to 5 per visitor every 5 minutes, like wrong passwords.
 - `docker-compose.yml` takes `LIA_BIND`, `LIA_CF_ACCESS_TEAM_DOMAIN` and `LIA_CF_ACCESS_AUD` from a `.env` file, so a VPS setup needs no edits to the file and `git pull` keeps working. `LIA_BIND=127.0.0.1` keeps the port to the machine. The default publishes it on IPv4 only (`0.0.0.0`).
