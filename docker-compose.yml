@@ -3,17 +3,21 @@ services:
     build: .
     image: moneylyzer:latest
     container_name: moneylyzer
-    # Reachable from your phone on the home Wi-Fi (sign-in required).
-    # For this-PC-only access use: "127.0.0.1:8080:8080"
+    # Reachable from your phone on the home Wi-Fi (sign-in required; IPv4). LIA_BIND=127.0.0.1 in a .env
+    # file next to this one keeps it to this computer: always on a VPS (Docker's published ports bypass ufw).
     ports:
-      - "8080:8080"
+      - "${LIA_BIND:-0.0.0.0}:8080:8080"
     volumes:
       - lia-data:/data        # database, Claude login, caches
     # Lets the app reach a local model (Ollama, LM Studio) on this computer as host.docker.internal,
     # also on Linux, where Docker Desktop does not add the name.
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # environment:
+    environment:
+      # Behind Cloudflare Access (docs/deploy-vps.md): set both in .env to refuse every request without
+      # its token. Empty (the default) leaves it off; one without the other refuses to start.
+      LIA_CF_ACCESS_TEAM_DOMAIN: ${LIA_CF_ACCESS_TEAM_DOMAIN:-}
+      LIA_CF_ACCESS_AUD: ${LIA_CF_ACCESS_AUD:-}
     #   LIA_DONATE_URL: ""      # hide the "Buy me a coffee" link
     #   LIA_COOKIE_SECURE: "1"  # only behind an HTTPS reverse proxy
     restart: unless-stopped

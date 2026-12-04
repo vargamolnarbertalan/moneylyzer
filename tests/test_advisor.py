@@ -370,6 +370,34 @@ class ContextPrivacyTests(TempDb):
                                "base_url": "https://api.openai.com/v1", "data_level": "relative"}, None)
         self.assertEqual(advisor.get_provider(pid).data_level, "full")  # only /data-level changes it
 
+    def test_a_saved_key_never_follows_a_changed_address(self):
+        pid = advisor.save_provider({"name": "OpenAI", "kind": "openai_compat", "model": "gpt-6.2-sol",
+                                     "base_url": "https://api.openai.com/v1"}, "sk-x-123456")
+        # same address (a trailing slash is the same place): the key stays
+        advisor.save_provider({"id": pid, "name": "Renamed", "kind": "openai_compat", "model": "gpt-6.2-sol",
+                               "base_url": "https://api.openai.com/v1/"}, None)
+        self.assertEqual(secrets_store.get(f"provider:{pid}"), "sk-x-123456")
+        # another address without a new key: refused, nothing saved
+        with self.assertRaises(llm.LLMError):
+            advisor.save_provider({"id": pid, "name": "OpenAI", "kind": "openai_compat", "model": "gpt-6.2-sol",
+                                   "base_url": "https://attacker.example/v1"}, None)
+        self.assertEqual(advisor.get_provider(pid).base_url, "https://api.openai.com/v1/")
+        self.assertEqual(secrets_store.get(f"provider:{pid}"), "sk-x-123456")
+        # another address with its own key: fine
+        advisor.save_provider({"id": pid, "name": "OpenAI", "kind": "openai_compat", "model": "gpt-6.2-sol",
+                               "base_url": "https://other.example/v1"}, "sk-new-654321")
+        self.assertEqual(secrets_store.get(f"provider:{pid}"), "sk-new-654321")
+        # removing the key while moving it is fine: nothing follows to the new address
+        advisor.save_provider({"id": pid, "name": "OpenAI", "kind": "openai_compat", "model": "gpt-6.2-sol",
+                               "base_url": "https://third.example/v1"}, None, clear_key=True)
+        self.assertIsNone(secrets_store.get(f"provider:{pid}"))
+        self.assertEqual(advisor.get_provider(pid).base_url, "https://third.example/v1")
+        # a model without a key (a local server) can move freely
+        local = advisor.save_provider({"name": "Local", "kind": "openai_compat", "model": "llama3.1:8b",
+                                       "base_url": "http://host.docker.internal:11434/v1"}, None)
+        advisor.save_provider({"id": local, "name": "Local", "kind": "openai_compat", "model": "llama3.1:8b",
+                               "base_url": "http://192.168.1.20:11434/v1"}, None)
+
     def test_a_partial_preferences_save_keeps_the_rest(self):
         advisor.save_settings(None, {"country": "Hungary", "risk": "growth", "allow_short_term": True})
         advisor.save_settings(None, {"risk": "conservative"})  # e.g. a tab opened before the country field existed

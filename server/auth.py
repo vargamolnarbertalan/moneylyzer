@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import logging
 import secrets
 import threading
@@ -55,7 +56,8 @@ def init() -> None:
 def ensure_setup_code() -> None:
     global _setup_code
     if user_count() == 0 and _setup_code is None:
-        _setup_code = secrets.token_hex(4).upper()
+        # 64 bits: the setup page can be reachable from the internet (a VPS) until the owner uses the code
+        _setup_code = secrets.token_hex(8).upper()
         log.warning("No account yet. One-time setup code: %s (enter it on the dashboard's setup page)", _setup_code)
 
 
@@ -86,13 +88,21 @@ def _check_password_rules(password: str) -> None:
         raise HTTPException(400, f"Use at least {MIN_PASSWORD} characters.")
 
 
-def setup(username: str, password: str, code: str) -> None:
+def setup(username: str, password: str, code: str, ip: str | None = None) -> None:
+    """`ip`: the visitor, when it is really known (behind Cloudflare Access); wrong codes are then limited per
+    visitor. Without it there is no limit: a shared proxy address would let anyone lock the owner out, and a
+    64-bit code can't be guessed anyway."""
     global _setup_code
     username = username.strip()
+    limit_key = "setup:" + ip if ip else None
+    if limit_key and _rate_limited(limit_key):
+        raise HTTPException(429, "Too many wrong setup codes. Wait 5 minutes.")
     with _lock:
         if user_count() > 0:
             raise HTTPException(409, "An account already exists. Sign in instead.")
-        if not _setup_code or not hmac.compare_digest(code.strip().upper(), _setup_code):
+        if not _setup_code or not hmac.compare_digest(code.strip().upper().encode(), _setup_code.encode()):
+            if limit_key:
+                _failures.setdefault(limit_key, []).append(time.time())  # _record_failure takes _lock, held here
             raise HTTPException(403, "Wrong setup code. It is printed in the container log (docker logs).")
         if not username or len(username) > 64:
             raise HTTPException(400, "Choose a username (up to 64 characters).")
@@ -176,6 +186,14 @@ def change_password(username: str, old: str, new: str, keep_token: str | None) -
 
 
 def client_ip(request: Request) -> str:
+    """The visitor's address for the login rate limit. Behind a Cloudflare Tunnel every request comes from the
+    tunnel, so the visitor is the CF-Connecting-IP header that Cloudflare sets; it is trusted only on a request
+    whose Access token was verified (server/access.py), so nobody can pick their own address by sending it."""
+    if getattr(request.state, "access_verified", False):
+        try:
+            return str(ipaddress.ip_address((request.headers.get("cf-connecting-ip") or "").strip()))
+        except ValueError:
+            pass
     return request.client.host if request.client else "unknown"
 
 
