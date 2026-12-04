@@ -11,6 +11,7 @@ import { Segmented } from "../components/Segmented";
 import { BlockSkeleton } from "../components/Skeleton";
 import { DASH, fixed2, isNum, MINUS, pct, plainPct, signedPp, typeLabel } from "../format";
 import { useResource, useTitle } from "../hooks";
+import { barFill } from "../bar";
 import { useBase } from "../live";
 import { usePref } from "../prefs";
 import { useSortFilter } from "../useSortFilter";
@@ -146,7 +147,7 @@ function ShareBars({ title, rows }: { title: string; rows: { label: string; weig
               <b>{plainPct(r.weight)}</b>
             </div>
             <div className="t" aria-hidden="true">
-              <i style={{ width: `${((r.weight / max) * 100).toFixed(1)}%` }} />
+              <i style={barFill(r.weight / max)} />
             </div>
           </div>
         ))}

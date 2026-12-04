@@ -1050,11 +1050,14 @@ code {
   margin-top: 4px;
   overflow: hidden;
 }
+/* The fill is always full width and slides left (barFill in src/bar.ts) so the track's overflow and rounding
+   cut it to size: the bar's length animates as a transform, never by changing its width. The gradient is
+   sized inline to the visible part and anchored right, so every bar shows all of it. */
 .bars .b .t i {
   display: block;
   height: 100%;
   border-radius: 99px;
-  background: var(--grad);
+  background: var(--grad) right / 100% 100% no-repeat;
 }
 .bars .more {
   font-size: 12.5px;
@@ -3836,11 +3839,11 @@ a.news-card:hover {
   animation: bar-in 0.6s var(--ease-out) backwards;
 }
 .bars .b .t i {
-  transition: width 0.4s var(--ease-out);
+  transition: transform 0.4s var(--ease-out);
 }
 @keyframes bar-in {
   from {
-    width: 0;
+    transform: translateX(-100%);
   }
 }
 

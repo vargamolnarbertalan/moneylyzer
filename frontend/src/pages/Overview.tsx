@@ -19,6 +19,7 @@ import { HoldingChip } from "../components/HoldingChip";
 import { DASH, asOfLabel, axisFormatter, isNum, localISODate, money, mwrBasis, plainPct, priceWithCcy, qty, signClass, signedMoney, typeLabel } from "../format";
 import { useResource, useTitle } from "../hooks";
 import { usePref } from "../prefs";
+import { barFill } from "../bar";
 import { useLive } from "../live";
 import { Link } from "../router";
 import { useSortFilter } from "../useSortFilter";
@@ -372,7 +373,7 @@ function Allocation({ rows, total, base }: { rows: Row[]; total: number | null; 
                 <b>{plainPct(r.weight)}</b>
               </div>
               <div className="t" aria-hidden="true">
-                <i style={{ width: `${(((r.weight as number) / max) * 100).toFixed(1)}%` }} />
+                <i style={barFill((r.weight as number) / max)} />
               </div>
             </div>
           ))}
