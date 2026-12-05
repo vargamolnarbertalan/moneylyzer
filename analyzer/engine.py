@@ -409,7 +409,7 @@ def summarize_position(
     divisor = float(item.get("price_divisor") or 1.0)
     out = {
         "quantity": None, "avg_cost": None, "value": None, "value_base": None, "cost": None,
-        "cost_base": None, "pnl": None, "pnl_base": None, "pnl_pct": None, "fx_now": None,
+        "cost_base": None, "pnl": None, "pnl_base": None, "pnl_pct": None, "pnl_pct_local": None, "fx_now": None,
         "realized_base": 0.0, "sells": 0, "closed": False, "check": "",
     }
     notes = []
@@ -481,6 +481,8 @@ def summarize_position(
         out["value"] = currency_value(quantity, price, divisor)
         if out["cost"] is not None:
             out["pnl"] = out["value"] - out["cost"]
+            # in the holding's own currency (what a broker shows): no exchange-rate move in it, unlike pnl_pct
+            out["pnl_pct_local"] = out["pnl"] / out["cost"] if out["cost"] else None
         if rate_now is None:
             notes.append(f"No live {currency}/{base} rate")
         else:

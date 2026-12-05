@@ -1440,6 +1440,13 @@ a.link-btn {
 .dt-rows .pl small {
   display: none;
 }
+/* A foreign holding's P/L in its own currency (backlog M-16): shown at every width, quieter than the pill. */
+.dt-rows .pl small.pl-local {
+  display: block;
+  font: 500 11.5px var(--num);
+  color: var(--muted);
+  margin-top: 2px;
+}
 /* Return column: what the figure measures stays visible ("a year" vs "since 2026-11-10"), or a two-week
    period return would read like an annual one */
 .dt-rows .ret {

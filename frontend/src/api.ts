@@ -22,6 +22,8 @@ export interface Row {
   pnl: Nullable<number>;
   pnl_base: Nullable<number>;
   pnl_pct: Nullable<number>;
+  /** P/L in the holding's own currency, as a broker shows it (no exchange-rate move in it). */
+  pnl_pct_local?: Nullable<number>;
   today_base: Nullable<number>;
   today_pct: Nullable<number>;
   /** Transactions recorded (buys and sells). */

@@ -119,7 +119,7 @@ def build_snapshot(quotes: dict[str, dict], fx_now: dict[str, float], base: str 
             "symbol": symbol or None, "price": price, "price_currency": price_currency, "price_source": source,
             "as_of": as_of, "prev_close": prev, "quantity": pos["quantity"], "avg_cost": pos["avg_cost"],
             "value": pos["value"], "value_base": pos["value_base"], "cost_base": pos["cost_base"],
-            "pnl": pos["pnl"], "pnl_base": pos["pnl_base"], "pnl_pct": pos["pnl_pct"],
+            "pnl": pos["pnl"], "pnl_base": pos["pnl_base"], "pnl_pct": pos["pnl_pct"], "pnl_pct_local": pos["pnl_pct_local"],
             "today_base": today_base, "today_pct": today_pct, "lots": len(item_lots), "sells": pos["sells"],
             "realized_base": pos["realized_base"], "closed": pos["closed"], "spark": closes, "check": check,
             "mwr": mwr,

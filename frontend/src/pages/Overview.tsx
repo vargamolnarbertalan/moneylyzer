@@ -8,6 +8,7 @@ import { AreaChart } from "../components/AreaChart";
 import { Tween } from "../components/Tween";
 import { Card, CardHeader } from "../components/Card";
 import { Explain } from "../components/Explain";
+import { currencySplit } from "../pnl";
 import { DataTable, type Column, type PhoneSortOption } from "../components/DataTable";
 import { Donut } from "../components/Donut";
 import { Pill } from "../components/Pill";
@@ -16,7 +17,7 @@ import { OverviewSkeleton, Skeleton } from "../components/Skeleton";
 import { Sparkline } from "../components/Sparkline";
 import { Treemap } from "../components/Treemap";
 import { HoldingChip } from "../components/HoldingChip";
-import { DASH, asOfLabel, axisFormatter, isNum, localISODate, money, mwrBasis, noBreakHyphens, plainPct, priceWithCcy, qty, signClass, signedMoney, typeLabel } from "../format";
+import { DASH, asOfLabel, axisFormatter, isNum, localISODate, money, mwrBasis, noBreakHyphens, pct, plainPct, priceWithCcy, qty, signClass, signedMoney, typeLabel } from "../format";
 import { useResource, useTitle } from "../hooks";
 import { usePref } from "../prefs";
 import { barFill } from "../bar";
@@ -411,6 +412,17 @@ const PHONE_SORT: readonly PhoneSortOption[] = [
   { key: "weight", label: "Weight", dir: "desc" },
 ];
 
+/** Under a foreign holding's P/L: the same in its own currency, as a broker app shows it (backlog M-16). */
+function LocalPnl({ row, base }: { row: Row; base: string }) {
+  const split = row.closed ? null : currencySplit(row, base);
+  if (!split) return null;
+  return (
+    <small className="pl-local" title={`P/L in ${split.currency}, without the exchange-rate move since you bought`}>
+      {split.currency} {pct(split.local)}
+    </small>
+  );
+}
+
 function makeColumns(base: string): readonly Column<Row>[] {
   return [
     {
@@ -481,6 +493,7 @@ function makeColumns(base: string): readonly Column<Row>[] {
         <span className="pl">
           <Pill fraction={r.pnl_pct} />
           <small>{money(r.value_base, base)}</small>
+          <LocalPnl row={r} base={base} />
         </span>
       ),
     },
