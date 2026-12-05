@@ -185,7 +185,7 @@ function Stats({ row, currency, base }: { row: Row | null; currency: string; bas
         </div>
         {row?.mwr && (
           <div className="sub">
-            <span className="keep">Return</span> <Explain term="xirr" /> <Pill fraction={row.mwr.rate} /> <span className="keep">{noBreakHyphens(mwrBasis(row.mwr))}</span>
+            <span className="keep">Return</span> <Explain term="xirr" /> <Pill fraction={row.mwr.rate} /> <span className="keep" aria-hidden="true">{noBreakHyphens(mwrBasis(row.mwr))}</span><span className="sr-only">{mwrBasis(row.mwr)}</span>
           </div>
         )}
       </Card>

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { decimalsOf, isNum, roundTo, type Num } from "../format";
+import { isNum, roundTo, shownDecimals, type Num } from "../format";
 import { reducedMotion } from "../motion";
 import { Fit } from "./Fit";
 
@@ -41,11 +41,11 @@ export function Tween({ value, format, unit = "", tone }: TweenProps) {
       return;
     }
     setFlash((f) => ({ dir: target > from ? "up" : "down", n: (f?.n ?? 0) + 1 }));
-    // Frames keep the end values' decimals (no "52 345,12542" in between), so none is wider than the
-    // wider end: that one sizes the number for the whole count, and the font doesn't pulse.
-    const places = Math.max(decimalsOf(from), decimalsOf(target));
+    // Frames show no more decimals than either end displays (no "52 345,12542" in between), so none is
+    // wider than the wider end: that one sizes the number for the whole count, and the font doesn't pulse.
     const start = fmt(from);
     const end = fmt(target);
+    const places = Math.min(shownDecimals(start), shownDecimals(end));
     setWidest(start.length > end.length ? start : end);
     const t0 = performance.now();
     const duration = 650;

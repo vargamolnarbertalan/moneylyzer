@@ -1,7 +1,7 @@
 // Run with: npm test (Node's own test runner; Node >= 22.18 strips the TypeScript types).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DASH, decimalsOf, longestRun, money, noBreakHyphens, priceWithCcy, roundTo, signedMoney } from "../src/format.ts";
+import { DASH, longestRun, money, noBreakHyphens, priceWithCcy, roundTo, shownDecimals, signedMoney } from "../src/format.ts";
 
 const NBSP = "\u00a0"; // no-break space: Intl's thousands separator in hu-HU
 const NNBSP = "\u202f"; // narrow no-break space
@@ -31,14 +31,31 @@ test("longestRun counts signs, the dash placeholder and prices with a currency",
   assert.equal(longestRun("ab\tcd\nefg"), 3);
 });
 
-test("decimalsOf counts the decimals as written, at most 6", () => {
-  assert.equal(decimalsOf(24350), 0);
-  assert.equal(decimalsOf(52345.12), 2);
-  assert.equal(decimalsOf(0.1), 1);
-  assert.equal(decimalsOf(24350.5), 1);
-  assert.equal(decimalsOf(1e-7), 6);
-  assert.equal(decimalsOf(1 / 3), 6);
-  assert.equal(decimalsOf(Number.NaN), 0);
+test("shownDecimals counts the digits after the decimal comma as displayed", () => {
+  assert.equal(shownDecimals(money(24350, "HUF")), 0);
+  assert.equal(shownDecimals(priceWithCcy(52345.12, "EUR", true)), 2);
+  assert.equal(shownDecimals(signedMoney(-1526343.31, "EUR")), 2);
+  assert.equal(shownDecimals(DASH), 0);
+});
+
+test("no count frame is wider than the wider end (Tween's places and widest)", () => {
+  const cases: [number, number, (v: number) => string][] = [
+    [24350, 24355.000000001, (v) => priceWithCcy(v, "HUF", true)], // a float tail the display hides
+    [10000.5, 9999.123, (v) => priceWithCcy(v, "USD", true)], // crosses a power of ten, different decimals
+    [52345.12, 52345.14, (v) => priceWithCcy(v, "EUR", true)],
+    [-120, 5268319, (v) => signedMoney(v, "HUF")],
+    [1.234567, 1.2341, (v) => priceWithCcy(v, "EUR", true)],
+  ];
+  for (const [from, target, fmt] of cases) {
+    const start = fmt(from);
+    const end = fmt(target);
+    const budget = longestRun(start.length > end.length ? start : end);
+    const places = Math.min(shownDecimals(start), shownDecimals(end));
+    for (let p = 0; p <= 1; p += 0.01) {
+      const v = roundTo(from + (target - from) * (1 - (1 - p) ** 3), places);
+      assert.ok(longestRun(fmt(v)) <= budget, `${fmt(v)} is wider than ${start} / ${end}`);
+    }
+  }
 });
 
 test("roundTo keeps a count frame at the end values' decimals", () => {

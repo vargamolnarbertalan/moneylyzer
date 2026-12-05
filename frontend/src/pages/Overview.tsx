@@ -135,7 +135,12 @@ function Hero({ snap }: { snap: Snapshot }) {
         </div>
         {(t.mwr || t.mwr_left_out > 0) && (
           <div className="sub">
-            <span className="keep">Return</span> <Explain term="xirr" /> {t.mwr ? <Pill fraction={t.mwr.rate} /> : DASH} {t.mwr && <span className="keep">{noBreakHyphens(mwrBasis(t.mwr))}</span>}
+            <span className="keep">Return</span> <Explain term="xirr" /> {t.mwr ? <Pill fraction={t.mwr.rate} /> : DASH} {t.mwr && (
+              <>
+                <span className="keep" aria-hidden="true">{noBreakHyphens(mwrBasis(t.mwr))}</span>
+                <span className="sr-only">{mwrBasis(t.mwr)}</span>
+              </>
+            )}
             {t.mwr_left_out > 0 && (
               <>
                 {" "}

@@ -50,12 +50,9 @@ export function longestRun(text: string): number {
   return Math.max(0, ...text.split(/[ \t\n\r]+/).map((part) => part.length));
 }
 
-/** How many decimals `n` has as written (0.1 → 1, 52345.12 → 2), at most 6 (a float's tail is noise). */
-export function decimalsOf(n: number): number {
-  if (!Number.isFinite(n) || Number.isInteger(n)) return 0;
-  const [mantissa = "", exponent = "0"] = n.toExponential().split("e");
-  const fraction = (mantissa.split(".")[1] ?? "").length - Number(exponent);
-  return Math.min(Math.max(fraction, 0), 6);
+/** How many digits follow the decimal comma in a formatted value ("52 345,12 €" → 2, "24 350 Ft" → 0). */
+export function shownDecimals(text: string): number {
+  return /,(\d+)/.exec(text)?.[1]?.length ?? 0;
 }
 
 export function roundTo(n: number, places: number): number {
