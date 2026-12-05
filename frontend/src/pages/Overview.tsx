@@ -16,7 +16,7 @@ import { OverviewSkeleton, Skeleton } from "../components/Skeleton";
 import { Sparkline } from "../components/Sparkline";
 import { Treemap } from "../components/Treemap";
 import { HoldingChip } from "../components/HoldingChip";
-import { DASH, asOfLabel, axisFormatter, isNum, localISODate, money, mwrBasis, plainPct, priceWithCcy, qty, signClass, signedMoney, typeLabel } from "../format";
+import { DASH, asOfLabel, axisFormatter, isNum, localISODate, money, mwrBasis, noBreakHyphens, plainPct, priceWithCcy, qty, signClass, signedMoney, typeLabel } from "../format";
 import { useResource, useTitle } from "../hooks";
 import { usePref } from "../prefs";
 import { barFill } from "../bar";
@@ -135,7 +135,7 @@ function Hero({ snap }: { snap: Snapshot }) {
         </div>
         {(t.mwr || t.mwr_left_out > 0) && (
           <div className="sub">
-            <span className="keep">Return</span> <Explain term="xirr" /> {t.mwr ? <Pill fraction={t.mwr.rate} /> : DASH} {t.mwr && <span className="keep">{mwrBasis(t.mwr)}</span>}
+            <span className="keep">Return</span> <Explain term="xirr" /> {t.mwr ? <Pill fraction={t.mwr.rate} /> : DASH} {t.mwr && <span className="keep">{noBreakHyphens(mwrBasis(t.mwr))}</span>}
             {t.mwr_left_out > 0 && (
               <>
                 {" "}

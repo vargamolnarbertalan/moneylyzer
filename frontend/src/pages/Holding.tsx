@@ -3,6 +3,7 @@ import { endpoints, type InstrumentDetail, type IntradayChart, type Row } from "
 import { INTERVALS, defaultInterval, intervalOptions, intervalsFor, isYahooSymbol, useIntraday, type Interval } from "../intraday";
 import { Alert } from "../components/Alert";
 import { AreaChart } from "../components/AreaChart";
+import { Fit } from "../components/Fit";
 import { Tween } from "../components/Tween";
 import { AiMark } from "../components/AiMark";
 import { Card, CardHeader } from "../components/Card";
@@ -14,7 +15,7 @@ import { Pill } from "../components/Pill";
 import { Purchases } from "../components/Purchases";
 import { Segmented } from "../components/Segmented";
 import { BlockSkeleton, Skeleton } from "../components/Skeleton";
-import { asOfLabel, ccyLabel, daysAgoISO, isNum, money, mwrBasis, price, priceWithCcy, qty, signClass, signedMoney, signedPrice, sourceLabel, typeLabel } from "../format";
+import { asOfLabel, ccyLabel, daysAgoISO, isNum, money, mwrBasis, noBreakHyphens, price, priceWithCcy, qty, signClass, signedMoney, signedPrice, sourceLabel, typeLabel } from "../format";
 import { useResource, useTitle } from "../hooks";
 import { useHeaderTitle } from "../pageTitle";
 import { usePref } from "../prefs";
@@ -184,7 +185,7 @@ function Stats({ row, currency, base }: { row: Row | null; currency: string; bas
         </div>
         {row?.mwr && (
           <div className="sub">
-            <span className="keep">Return</span> <Explain term="xirr" /> <Pill fraction={row.mwr.rate} /> <span className="keep">{mwrBasis(row.mwr)}</span>
+            <span className="keep">Return</span> <Explain term="xirr" /> <Pill fraction={row.mwr.rate} /> <span className="keep">{noBreakHyphens(mwrBasis(row.mwr))}</span>
           </div>
         )}
       </Card>
@@ -214,7 +215,9 @@ function Stats({ row, currency, base }: { row: Row | null; currency: string; bas
         <div className="k">
           Average cost <Explain term="avgCost" />
         </div>
-        <div className="mid">{priceWithCcy(row?.avg_cost, currency, true)}</div>
+        <div className="mid">
+          <Fit text={priceWithCcy(row?.avg_cost, currency, true)} />
+        </div>
         <div className="sub">{buys > 0 ? `from ${buys} ${buys === 1 ? "purchase" : "purchases"}` : "from your holding record"}</div>
       </Card>
     </div>

@@ -44,6 +44,30 @@ function breakable(text: string): string {
   return text.replace(/ ([^\d .,\s+\-−]+)$/, " $1");
 }
 
+/** The length of the longest piece of `text` a line can't break inside: no-break spaces (the thousands
+ *  separators) join, ordinary whitespace splits. A number slot shrinks its font by this (see `.fit`). */
+export function longestRun(text: string): number {
+  return Math.max(0, ...text.split(/[ \t\n\r]+/).map((part) => part.length));
+}
+
+/** How many decimals `n` has as written (0.1 → 1, 52345.12 → 2), at most 6 (a float's tail is noise). */
+export function decimalsOf(n: number): number {
+  if (!Number.isFinite(n) || Number.isInteger(n)) return 0;
+  const [mantissa = "", exponent = "0"] = n.toExponential().split("e");
+  const fraction = (mantissa.split(".")[1] ?? "").length - Number(exponent);
+  return Math.min(Math.max(fraction, 0), 6);
+}
+
+export function roundTo(n: number, places: number): number {
+  const f = 10 ** places;
+  return Math.round(n * f) / f;
+}
+
+/** Hyphens that don't break ("2026-11-12" stays whole on a line), for dates inside a `.keep` phrase. */
+export function noBreakHyphens(text: string): string {
+  return text.replace(/-/g, "\u2011");
+}
+
 /** Money in a currency, Hungarian style: 1 234 567 Ft, 1 234,56 €. */
 export function money(v: Num, ccy: string): string {
   return isNum(v) ? breakable(moneyFormat(ccy).format(NO_DECIMALS.has((ccy || "").toUpperCase()) ? Math.round(v) : v)) : DASH;
