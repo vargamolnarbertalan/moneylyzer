@@ -57,7 +57,10 @@ docker logs moneylyzer        # shows the one-time setup code on first start
 
 1. Open <http://localhost:8080>, enter the setup code from the log, then choose a username and a
    password (10+ characters). Accept the "not financial advice" notice.
-2. Add holdings with **Holdings → Add holding**, or import CSV files on **Import**.
+2. Add holdings with **Holdings → Add holding**, or import CSV files on **Import**. For gold held as a
+   commodity (such as Revolut's XAU), search *gold*, *XAU* or *arany* and pick **Gold (XAU)**: quantities are troy
+   ounces, and the price is COMEX gold futures (`GC=F`) times the day's exchange rate, about 1% above the spot
+   price a broker shows. No free spot-gold source can be used without an account.
 3. Prices appear within a minute. Add more purchases on a holding's page.
 4. Optional: **Settings → AI models** to connect a model for the AI analyst.
 
