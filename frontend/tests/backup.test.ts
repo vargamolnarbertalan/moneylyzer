@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { describeCounts, exportProblem, fileNameFrom, localStamp, partsText } from "../src/backup.ts";
 
 const NBSP = String.fromCharCode(0xa0); // Intl hu-HU groups thousands with a no-break space
-const ok = { data: true, settings: false, encrypt: false, password: "", confirm: "" };
+const ok = { data: true, settings: false, encrypt: false, password: "", confirm: "", account: "" };
 
 test("exportProblem asks for at least one part", () => {
   assert.equal(exportProblem({ ...ok, data: false }), "Tick Data, Settings or both.");
@@ -44,4 +44,11 @@ test("localStamp shows a UTC stamp in local time, minutes only", () => {
   const expected = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   assert.equal(localStamp("2026-12-05T13:03:09Z"), expected);
   assert.equal(localStamp("garbage"), "garbage");
+});
+
+test("exportProblem asks for the sign-in password only when keys could go along", () => {
+  const encrypted = { ...ok, encrypt: true, password: "long enough", confirm: "long enough" };
+  assert.equal(exportProblem({ ...encrypted, settings: true }), "Enter your sign-in password to include the AI API keys.");
+  assert.equal(exportProblem({ ...encrypted, settings: true, account: "my login pw" }), null);
+  assert.equal(exportProblem(encrypted), null); // data only: no keys, no need
 });
