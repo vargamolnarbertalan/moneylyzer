@@ -59,7 +59,7 @@ class TempInstance(unittest.TestCase):
 
     def export_from_a(self, **kw):
         self.seed()
-        return backup.export_bytes(**kw)
+        return backup.export_bytes(**{"include_keys": "password" in kw, **kw})
 
     def move_to_b(self):
         self.use(Path(self.tmp.name) / "b")
@@ -167,7 +167,7 @@ class ReadRefusalTests(TempInstance):
 class EncryptionTests(TempInstance):
     def test_encrypted_file_holds_keys_and_reads_back_with_the_password(self):
         self.seed()
-        file = backup.export_bytes(data=True, settings=True, password="correct horse")
+        file = backup.export_bytes(data=True, settings=True, password="correct horse", include_keys=True)
         self.assertNotIn(KEY.encode(), file)
         self.assertTrue(backup.is_encrypted(file))
         parsed = backup.read(file, "correct horse")
@@ -466,7 +466,7 @@ class SecurityTests(TempInstance):
     def test_secrets_must_look_like_keys(self):
         self.seed()
         secrets_store.put("provider:p1", "sk-has\nnewline-1234")
-        file = backup.export_bytes(data=False, settings=True, password="checked keys")
+        file = backup.export_bytes(data=False, settings=True, password="checked keys", include_keys=True)
         with self.assertRaises(backup.BackupError):
             backup.read(file, "checked keys")
 
@@ -599,6 +599,65 @@ class TrustTests(TempInstance):
         self.move_to_b()
         backup.import_bytes(packed(doc), None, ["settings"])
         self.assertEqual(sum(r["is_default"] for r in self.rows("ai_providers", "id")), 1)
+
+
+class FinalReviewTests(TempInstance):
+    """Third security review's low findings (2026-12-05)."""
+
+    def data_doc(self):
+        self.seed()
+        return doc_of(backup.export_bytes(data=True, settings=False))
+
+    def refused(self, doc):
+        with self.assertRaises(backup.BackupError):
+            backup.read(packed(doc))
+
+    def test_message_meta_must_have_the_shape_the_ai_page_reads(self):
+        for meta in ("oops", {"provider": "x"}, {"proposals": "x"}, {"sources": 5}):
+            with self.subTest(meta=meta):
+                doc = self.data_doc()
+                set_cell(doc, "ai_conversations", 0, "messages",
+                         json.dumps([{"role": "assistant", "content": "x", "meta": meta}]))
+                self.refused(doc)
+        doc = self.data_doc()
+        good = {"provider": {"id": "p1", "name": "My API"}, "sources": [], "proposals": []}
+        set_cell(doc, "ai_conversations", 0, "messages", json.dumps([{"role": "assistant", "content": "x", "meta": good}]))
+        backup.read(packed(doc))
+
+    def test_stamps_and_dates_take_ascii_digits_only(self):
+        arabic = "".join(chr(0x0660 + int(c)) if c.isdigit() else c for c in "2026-12-01 10:00:00")
+        for column in ("created_at", "updated_at"):
+            with self.subTest(column=column):
+                doc = self.data_doc()
+                set_cell(doc, "ai_conversations", 0, column, arabic)
+                self.refused(doc)
+
+    def test_currency_codes_are_upper_case_except_quoted_prices(self):
+        for table, column in (("instruments", "currency"), ("fx_usd", "currency"), ("lots", "paid_currency")):
+            with self.subTest(table=table):
+                doc = self.data_doc()
+                set_cell(doc, table, 0, column, "eur")
+                self.refused(doc)
+
+    def test_a_legacy_column_neither_blocks_the_export_nor_the_import(self):
+        self.seed()
+        with db.connect() as conn:
+            conn.execute("ALTER TABLE lots ADD COLUMN cost_huf REAL")  # pre-1.0 databases still have it
+        doc = doc_of(backup.export_bytes(data=True, settings=False))
+        self.assertNotIn("cost_huf", doc["tables"]["lots"]["columns"])
+        doc["tables"]["lots"]["columns"].append("cost_huf")  # an export made before this fix
+        for row in doc["tables"]["lots"]["rows"]:
+            row.append(None)
+        self.move_to_b()
+        backup.import_bytes(packed(doc), None, ["data"])
+        self.assertEqual(len(self.rows("lots", "lot_id")), 2)
+
+    def test_keys_are_left_out_unless_asked_for(self):
+        self.seed()
+        file = backup.export_bytes(data=False, settings=True, password="long password")
+        self.assertFalse(backup.read(file, "long password").keys_included)
+        file = backup.export_bytes(data=False, settings=True, password="long password", include_keys=True)
+        self.assertTrue(backup.read(file, "long password").keys_included)
 
 
 if __name__ == "__main__":

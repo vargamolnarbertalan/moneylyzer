@@ -882,7 +882,10 @@ async def backup_import(file: UploadFile = File(...), password: str | None = For
 
 @app.get("/api/backup/restore-point")
 def backup_restore_point(user: str = Depends(auth.require_user)):
-    return {"point": backup.restore_point()}
+    try:
+        return {"point": backup.restore_point()}
+    except backup.BackupError:  # another backup operation holds the lock: the page shows no Undo for now
+        return {"point": None}
 
 
 @app.post("/api/backup/undo")

@@ -48,6 +48,9 @@ SETTINGS_TABLES = ("app_settings", "ui_prefs", "ai_providers", "ai_settings")
 PARTS = {"data": DATA_TABLES, "settings": SETTINGS_TABLES}
 # Settings that belong to one instance and its user, never carried over: each user accepts the disclaimer there.
 PER_INSTANCE_SETTINGS = ("disclaimer_accepted",)
+# Columns older databases still carry but nothing reads (lots.cost_huf, before paid_amount): never exported, and
+# dropped from an older file, so a database from before 1.0 can still be moved to a fresh server.
+LEGACY_COLUMNS = {"lots": ("cost_huf",)}
 APP_SETTING_KEYS = ("base_currency", "live_seconds")
 AI_SETTING_KEYS = ("persona", "preferences", "rules", "claude_login_effort_default")
 BUILTIN_PROVIDER = "claude-login"  # advisor.BUILTIN_ID: the subscription route, locked to claude_code
@@ -76,8 +79,7 @@ KEY_RE = re.compile(r"\s*[\x21-\x7e]+\s*")  # server/main.py KEY_PATTERN: what t
 CURRENCY_RE = re.compile(r"[A-Z]{3}")
 # Stored currencies also include the minor units Yahoo quotes in (GBp, ZAc: analyzer/engine.py MINOR_UNITS)
 STORED_CURRENCY_RE = re.compile(r"[A-Za-z]{3}")
-DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
-STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")  # advisor._stamp
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # ASCII digits: Python's \d also matches other scripts
 CONVERSATION_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,40}")  # server/main.py CONVERSATION_ID
 
 # One backup operation at a time: each can hold a 50 MB upload and its parsed tables in memory.
@@ -153,7 +155,7 @@ def _columns(conn, table: str) -> dict[str, str]:
 
 # ---------------------------------------------------------------- export
 def _dump_table(conn, table: str) -> dict:
-    cols = list(_columns(conn, table))
+    cols = [c for c in _columns(conn, table) if c not in LEGACY_COLUMNS.get(table, ())]
     where = ""
     if table == "app_settings":
         where = " WHERE key NOT IN (" + ",".join("?" * len(PER_INSTANCE_SETTINGS)) + ")"
@@ -206,7 +208,7 @@ def _gzip(doc: dict) -> bytes:
     return gzip.compress(json.dumps(doc, separators=(",", ":")).encode(), mtime=0)
 
 
-def export_bytes(*, data: bool, settings: bool, password: str | None = None, include_keys: bool = True) -> bytes:
+def export_bytes(*, data: bool, settings: bool, password: str | None = None, include_keys: bool = False) -> bytes:
     """The backup file for the ticked parts. With a password it is encrypted, and with `include_keys` (the server
     asks for the sign-in password first) it also carries the AI API keys. A plain file never does."""
     parts = _chosen(data, settings)
@@ -316,6 +318,10 @@ def _check_tables(doc: dict) -> tuple[tuple[str, ...], dict[str, dict]]:
         cols = table["columns"]
         if not cols or not all(isinstance(c, str) for c in cols) or len(set(cols)) != len(cols):
             raise BackupError(f"The backup's {name} table has unreadable column names.")
+        legacy = [i for i, c in enumerate(cols) if c in LEGACY_COLUMNS.get(name, ())]
+        if legacy and all(isinstance(r, list) and len(r) == len(cols) for r in table["rows"]):
+            table["rows"] = [[v for i, v in enumerate(r) if i not in legacy] for r in table["rows"]]
+            table["columns"] = cols = [c for i, c in enumerate(cols) if i not in legacy]
         unknown = [c for c in cols if c not in schema[name]]
         if unknown:
             raise BackupError(f"The backup's {name} table has columns this version doesn't know: {', '.join(unknown)[:80]}.")
@@ -337,9 +343,12 @@ def _text(max_len: int, required: bool = False):
     return check
 
 
-def _currency(required: bool = False):
+def _currency(required: bool = False, quoted: bool = False):
+    """A currency code as the app stores it: upper case, except a quoted price's minor unit (GBp, ZAc)."""
+    pattern = STORED_CURRENCY_RE if quoted else CURRENCY_RE
+
     def check(v):
-        return (v is None and not required) or (isinstance(v, str) and bool(STORED_CURRENCY_RE.fullmatch(v)))
+        return (v is None and not required) or (isinstance(v, str) and bool(pattern.fullmatch(v)))
     return check
 
 
@@ -353,14 +362,37 @@ def _date(v) -> bool:
     return True
 
 
+def _stamp(v) -> bool:
+    """advisor._stamp's form, in ASCII digits, and a real time: anything else sorts past every real stamp and
+    would escape the conversation retention."""
+    if not isinstance(v, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}", v):
+        return False
+    try:
+        datetime.strptime(v, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return False
+    return True
+
+
+def _meta(meta) -> bool:
+    """An answer's meta as the AI analyst page and the proposal cards read it (advisor.save_turn writes it)."""
+    if meta is None:
+        return True
+    if not isinstance(meta, dict):
+        return False
+    return (meta.get("provider") is None or isinstance(meta["provider"], dict)) and all(
+        meta.get(k) is None or isinstance(meta[k], list) for k in ("sources", "proposals", "proposal_notes"))
+
+
 def _messages(v) -> bool:
-    """A conversation's messages as the AI analyst page reads them: objects with a role and text content."""
+    """A conversation's messages as the AI analyst page reads them: objects with a role, text content and meta."""
     try:
         messages = json.loads(v) if isinstance(v, str) else None
     except (ValueError, RecursionError):
         return False
     return isinstance(messages, list) and all(
         isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
+        and _meta(m.get("meta")) and all(isinstance(p, dict) for p in ((m.get("meta") or {}).get("proposals") or []))
         for m in messages)
 
 
@@ -378,10 +410,10 @@ ROW_RULES = {
                     "market_symbol": _text(200), "notes": _text(20000), "updated_at": _STAMP},
     "lots": {"instrument_id": _text(200, True), "buy_date": _date, "paid_currency": _currency(), "notes": _text(20000),
              "platform": _text(1000)},
-    "prices": {"instrument_id": _text(200, True), "date": _date, "currency": _currency(), "source": _text(40)},
+    "prices": {"instrument_id": _text(200, True), "date": _date, "currency": _currency(quoted=True), "source": _text(40)},
     "fx_usd": {"currency": _currency(True), "date": _date, "source": _text(40)},
     "ai_conversations": {"id": _matches(CONVERSATION_ID_RE), "title": _text(1000), "provider_id": _text(32),
-                         "model": _text(200), "created_at": _matches(STAMP_RE), "updated_at": _matches(STAMP_RE),
+                         "model": _text(200), "created_at": _stamp, "updated_at": _stamp,
                          "messages": _messages},
     "ai_providers": {"name": _text(80, True), "created_at": _STAMP},
 }
@@ -490,10 +522,10 @@ def _check_providers(table: dict) -> None:
 
 def _check_rows(tables: dict[str, dict]) -> None:
     for name, table in tables.items():
-        rules = ROW_RULES.get(name, {})
-        for row in _rows(table):
-            for col, check in rules.items():
-                if col in row and not check(row[col]):
+        checks = [(i, col, ROW_RULES[name][col]) for i, col in enumerate(table["columns"]) if col in ROW_RULES.get(name, {})]
+        for row in table["rows"]:
+            for i, col, check in checks:
+                if not check(row[i]):
                     raise BackupError(f"The backup's {name} table has an invalid {col} value.")
     for name, check in (("app_settings", _check_app_settings), ("ui_prefs", _check_ui_prefs),
                         ("ai_settings", _check_ai_settings), ("ai_providers", _check_providers)):
@@ -703,16 +735,17 @@ def import_bytes(file: bytes, password: str | None, parts) -> dict:
         point = _save_restore_point(chosen)
         kept_keys = secrets_store.all_items()
         try:
-            if "settings" in chosen and not b.keys_included:
-                for name in _moved_keys(_bindings(), _file_bindings(b)):  # before the commit, never after
+            # keys change before the commit, never after: no moment where a moved model still has a key
+            if "settings" in chosen and b.keys_included:
+                secrets_store.replace_all(b.secrets)  # the file's own keys, for the file's own models
+            elif "settings" in chosen:
+                for name in _moved_keys(_bindings(), _file_bindings(b)):
                     secrets_store.delete(name)
             _apply(b, chosen)
         except BackupError:
             secrets_store.replace_all(kept_keys)
             _remove_point(point)
             raise
-        if "settings" in chosen and b.keys_included:
-            secrets_store.replace_all(b.secrets)  # the file's own keys, for the file's own models
         _after_import()
         _prune()
     return {**b.summary(), "parts": list(chosen)}
