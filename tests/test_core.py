@@ -103,6 +103,26 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(out["quantity"], 10)
         self.assertIn("holding row says 7", out["check"])
 
+    def test_pnl_in_the_holdings_own_currency_matches_the_broker(self):
+        """Owner's TKO at Revolut on 2026-12-05: avg 145.02 USD, price ~209 USD, unrealized +44.12% in USD,
+        while the HUF figure is much lower because USD fell against HUF since the purchases."""
+        lots = [{"lot_id": 1, "buy_date": "2024-12-23", "side": "buy", "quantity": 32.53358, "unit_price": 143.39,
+                 "paid_amount": 4665.12, "paid_currency": "USD"},
+                {"lot_id": 2, "buy_date": "2025-09-18", "side": "buy", "quantity": 0.901621, "unit_price": 202.16,
+                 "paid_amount": 182.27, "paid_currency": "USD"},
+                {"lot_id": 3, "buy_date": "2025-09-18", "side": "sell", "quantity": 0.9, "unit_price": 202.53,
+                 "paid_amount": 182.27, "paid_currency": "USD"}]
+        rates = {"2024-12-23": 396.4, "2025-09-18": 332.0}
+        out = summarize_position(self.usd, lots, 209.0, "USD", {"USD": 341.1}, lambda c, d: rates.get(d))
+        self.assertAlmostEqual(out["avg_cost"], 145.02, places=2)
+        self.assertAlmostEqual(out["pnl_pct_local"], 0.4412, places=3)  # Revolut's +44,12%
+        self.assertLess(out["pnl_pct"], 0.26)  # in HUF: the dollar's fall since the purchase is in it
+
+    def test_pnl_in_own_currency_is_unknown_without_a_cost(self):
+        item = dict(self.usd, quantity=2, avg_cost=None)
+        out = summarize_position(item, [], 150.0, "USD", {"USD": 340.0}, lambda c, d: None)
+        self.assertIsNone(out["pnl_pct_local"])
+
     def test_foreign_holding_without_lots_asks_for_purchases(self):
         item = dict(self.usd, quantity=2, avg_cost=100.0)
         out = summarize_position(item, [], 150.0, "USD", {"USD": 340.0}, lambda c, d: None)

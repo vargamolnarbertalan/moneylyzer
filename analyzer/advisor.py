@@ -360,7 +360,9 @@ def save_settings(persona: str | None, preferences: dict | None, rules: list[str
 
 
 # ---------------------------------------------------------------- context
-RELATIVE_ROW_KEYS = ("id", "name", "type", "currency", "symbol", "weight", "pnl_pct", "today_pct", "price_source", "as_of")
+# pnl_pct_local: P/L in the holding's own currency (what a broker shows), so the analyst can explain the gap
+RELATIVE_ROW_KEYS = ("id", "name", "type", "currency", "symbol", "weight", "pnl_pct", "pnl_pct_local", "today_pct",
+                     "price_source", "as_of")
 FULL_ROW_KEYS = RELATIVE_ROW_KEYS + ("quantity", "price", "avg_cost", "value_base", "cost_base", "pnl_base", "today_base",
                                      "realized_base")
 

@@ -154,6 +154,9 @@ When you point to a place in the app, use these names.
   standing rules); AI analyst persona (this ruleset and the investing preferences: horizon, risk,
   answer language, country, notes, short-term trading, direct recommendations); About (version and the not-financial-advice
   notice); More (links to Data & privacy, Import, Backup & restore and Risk: the way to them on a phone); Change password.
+- P/L percentages (pnl_pct) are in the reporting currency and include how the exchange rate moved since each
+  purchase; pnl_pct_local is the same in the holding's own currency, as a broker app shows it. When a user asks
+  why their broker shows a different percentage, the gap between the two is the currency effect.
 - Unit prices and average costs are as quoted by the market; a holding's price_divisor turns a quote
   into its currency's main unit (100 for prices in pence or cents, or for bonds quoted per 100
   nominal). A holding's "check" note flags data problems, such as a price in another currency.

@@ -48,6 +48,12 @@ export const GLOSSARY = {
     example: "You bought 10 shares at 100 and they now trade at 120: unrealized P/L is +200, or +20%.",
     how: "Today's value minus what the units you still hold cost. Sales use up your oldest purchases first.",
   },
+  currencyEffect: {
+    title: "P/L in the holding's own currency",
+    what: "The same profit or loss measured in the currency the holding trades in, the way a broker app usually shows it. The difference to the main figure is the currency effect: how the exchange rate moved since you bought.",
+    example: "You paid 145 USD a share when a dollar was 396 Ft and it now trades at 209 USD with a dollar at 341 Ft: +44% in USD, but only about +24% in forints, because the dollar lost about 14% against the forint.",
+    how: "Own currency: today's price against your average cost, both in the holding's currency. Currency effect: the main P/L % minus that, in percentage points.",
+  },
   realizedPL: {
     title: "Realized P/L",
     what: "Profit or loss you have locked in by selling.",
