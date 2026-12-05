@@ -818,9 +818,21 @@ async def _read_backup(file: UploadFile) -> bytes:
     return raw
 
 
+async def _after_restore() -> None:
+    """The import is committed: rebuild from stored data now, and fetch quotes and histories for the holdings
+    on the live loop's next pass rather than inside this request (a fresh server could pass a proxy timeout).
+    A failure here must not report a committed import as failed."""
+    try:
+        await hub.recompute()
+    except Exception:  # noqa: BLE001 - logged; the live loop retries on its own
+        log.exception("recompute after a backup import failed")
+    for instrument_id in db.get_instruments()["instrument_id"].astype(str):
+        hub.request_refresh(instrument_id)
+
+
 @app.post("/api/backup/export")
 async def backup_export(body: ExportBody, user: str = Depends(auth.require_user)):
-    advisor.purge_conversations()  # expired AI conversations never reach a backup
+    await asyncio.to_thread(advisor.purge_conversations)  # expired AI conversations never reach a backup
     try:
         file = await asyncio.to_thread(backup.export_bytes, data=body.data, settings=body.settings,
                                        password=body.password or None)
@@ -855,7 +867,7 @@ async def backup_import(file: UploadFile = File(...), password: str | None = For
     except backup.BackupError as exc:
         raise HTTPException(400, str(exc)) from None
     log.info("backup imported by %s: %s", user, ",".join(result["parts"]))
-    await hub.refresh(force=True)
+    await _after_restore()
     return jsonable(result)
 
 
@@ -871,7 +883,7 @@ async def backup_undo(user: str = Depends(auth.require_user)):
     except backup.BackupError as exc:
         raise HTTPException(400, str(exc)) from None
     log.info("backup import undone by %s: %s", user, ",".join(result["parts"]))
-    await hub.refresh(force=True)
+    await _after_restore()
     return jsonable(result)
 
 

@@ -264,6 +264,21 @@ function Review({
           </span>
         </label>
       </fieldset>
+      {parts.includes("settings") && summary.providers.length > 0 && (
+        <div className="sub">
+          <p>AI models in this backup:</p>
+          <ul className="plain-list">
+            {summary.providers.map((m) => (
+              <li key={`${m.name}|${m.base_url}|${m.model}`}>
+                {m.name}
+                {m.base_url ? ` (${m.base_url})` : ""}
+                {m.default ? " · default" : ""}
+              </li>
+            ))}
+          </ul>
+          <p>They come in at relative detail; switch a model to full detail in Settings if you want it to see amounts.</p>
+        </div>
+      )}
       {parts.length > 0 && (
         <div id={`${uid}w`} className="warn-panel" role="group" aria-label="Confirm the import">
           <p>

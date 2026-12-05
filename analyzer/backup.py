@@ -8,6 +8,10 @@ password by scrypt, and every header field authenticated as associated data, so 
 AI API keys ("secrets") are only ever written inside an encrypted file. The login (app_users, app_sessions),
 the Claude subscription login and the news/benchmark caches are never in a backup: each instance keeps its own.
 
+A backup file is untrusted input (it may come from someone else, or be damaged), so every row passes the same
+rules the app's own forms and CSV imports apply before anything is written, and a saved API key is only ever
+kept for a model that still points where the key was saved for.
+
 Rows are stored by column name, so a file from an older schema still imports: a missing column takes its
 default. A file from a newer format version is refused.
 """
@@ -17,19 +21,25 @@ import base64
 import gzip
 import io
 import json
+import math
 import os
 import re
 import secrets
+import threading
+import zlib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-from analyzer import db, secrets_store
+from analyzer import db, prefs, secrets_store
 from analyzer.engine import fifo_shortfall, shortfall_message
+from analyzer.llm import KINDS, LLMError, Provider, validate as validate_provider
+from analyzer.persona import clean_persona, normalize_preferences, normalize_rules
 
 FORMAT = "moneylyzer-backup"
 VERSION = 1
@@ -38,17 +48,35 @@ SETTINGS_TABLES = ("app_settings", "ui_prefs", "ai_providers", "ai_settings")
 PARTS = {"data": DATA_TABLES, "settings": SETTINGS_TABLES}
 # Settings that belong to one instance and its user, never carried over: each user accepts the disclaimer there.
 PER_INSTANCE_SETTINGS = ("disclaimer_accepted",)
+APP_SETTING_KEYS = ("base_currency", "live_seconds")
+AI_SETTING_KEYS = ("persona", "preferences", "rules", "claude_login_effort_default")
+BUILTIN_PROVIDER = "claude-login"  # advisor.BUILTIN_ID: the subscription route, locked to claude_code
 
 MAX_FILE_BYTES = 50 * 1024 * 1024  # an upload; the server refuses bigger bodies before they reach here
-MAX_PAYLOAD_BYTES = 300 * 1024 * 1024  # decompressed: a small file can't expand into a memory bomb
+# Decompressed, and the number of JSON arrays/objects (one per row): parsed JSON takes far more memory than its
+# text, and the VPS has well under 1 GB, so a small hostile file must not expand into an out-of-memory kill.
+# Real backups are far below both (a few years of daily prices for dozens of holdings: ~100k rows, a few MB).
+MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
+MAX_CONTAINERS = 400_000
 MIN_PASSWORD_LENGTH = 8
 
 # scrypt N=2^16 (64 MiB), r=8, p=2: one of the equivalent settings in the OWASP Password Storage Cheat Sheet
-# (checked 2026-12-05); 64 MiB rather than 128 because the VPS has well under 1 GB free. A file's own parameters
-# are accepted only within these bounds, so a crafted file can't make the server derive with gigabytes.
+# (checked 2026-12-05); 64 MiB rather than 128 because the VPS has well under 1 GB free. Only these parameters
+# are accepted from a file: this app writes no others, and a crafted file must not pick a costlier derivation.
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 16, 8, 2
-MAX_SCRYPT_MEMORY = 128 * 1024 * 1024
+ACCEPTED_SCRYPT_P = (1, 2)
 RESTORE_POINTS_KEPT = 3
+RESTORE_POINT_DAYS = 30
+
+PROVIDER_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
+SECRET_NAME_RE = re.compile(r"provider:[A-Za-z0-9_-]{1,32}")
+KEY_RE = re.compile(r"\s*[\x21-\x7e]+\s*")  # server/main.py KEY_PATTERN: what the form accepts as an API key
+CURRENCY_RE = re.compile(r"[A-Z]{3}")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+# One backup operation at a time: each can hold a 50 MB upload and its parsed tables in memory.
+_LOCK = threading.RLock()
+LOCK_WAIT_SECONDS = 120
 
 
 class BackupError(ValueError):
@@ -57,6 +85,16 @@ class BackupError(ValueError):
 
 class PasswordNeeded(BackupError):
     """The file is encrypted and no password was given."""
+
+
+@contextmanager
+def _exclusive():
+    if not _LOCK.acquire(timeout=LOCK_WAIT_SECONDS):
+        raise BackupError("Another backup or import is running. Try again in a minute.")
+    try:
+        yield
+    finally:
+        _LOCK.release()
 
 
 @dataclass
@@ -72,10 +110,22 @@ class Backup:
     def keys_included(self) -> bool:
         return bool(self.secrets)
 
+    def providers(self) -> list[dict]:
+        t = self.tables.get("ai_providers")
+        if not t:
+            return []
+        out = []
+        for row in t["rows"]:
+            r = dict(zip(t["columns"], row))
+            out.append({"name": r.get("name"), "kind": r.get("kind"), "model": r.get("model"),
+                        "base_url": r.get("base_url") or "", "default": bool(r.get("is_default"))})
+        return out
+
     def summary(self) -> dict:
         return {"parts": list(self.parts), "created_at": self.created_at, "app_version": self.app_version,
                 "encrypted": self.encrypted, "keys_included": self.keys_included,
-                "counts": {name: len(t["rows"]) for name, t in self.tables.items()}}
+                "counts": {name: len(t["rows"]) for name, t in self.tables.items()},
+                "providers": self.providers()}
 
 
 def _app_version() -> str:
@@ -95,6 +145,7 @@ def _columns(conn, table: str) -> dict[str, str]:
     return {r["name"]: (r["type"] or "").upper() for r in conn.execute(f"PRAGMA table_info({table})")}
 
 
+# ---------------------------------------------------------------- export
 def _dump_table(conn, table: str) -> dict:
     cols = list(_columns(conn, table))
     where = ""
@@ -129,7 +180,10 @@ def _aad(header: dict) -> bytes:
 
 
 def _derive(password: str, salt: bytes, n: int, r: int, p: int) -> bytes:
-    return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(password.encode("utf-8"))
+    try:
+        return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(password.encode("utf-8"))
+    except (MemoryError, ValueError):
+        raise BackupError("This backup's encryption settings are not supported.") from None
 
 
 def _encrypt(gz: bytes, password: str, created_at: str) -> bytes:
@@ -142,18 +196,28 @@ def _encrypt(gz: bytes, password: str, created_at: str) -> bytes:
     return json.dumps({**header, "ciphertext": base64.b64encode(ciphertext).decode()}).encode()
 
 
+def _gzip(doc: dict) -> bytes:
+    return gzip.compress(json.dumps(doc, separators=(",", ":")).encode(), mtime=0)
+
+
 def export_bytes(*, data: bool, settings: bool, password: str | None = None) -> bytes:
     """The backup file for the ticked parts. With a password it is encrypted and also carries the AI API keys."""
     parts = _chosen(data, settings)
     if password is not None and len(password) < MIN_PASSWORD_LENGTH:
         raise BackupError(f"Use a password of at least {MIN_PASSWORD_LENGTH} characters.")
-    doc = _payload(parts, with_secrets=password is not None)
-    gz = gzip.compress(json.dumps(doc, separators=(",", ":")).encode(), mtime=0)
+    with _exclusive():
+        doc = _payload(parts, with_secrets=password is not None)
+    gz = _gzip(doc)
     return gz if password is None else _encrypt(gz, password, doc["created_at"])
 
 
-def _expected() -> BackupError:
+# ---------------------------------------------------------------- reading a file
+def _not_a_backup() -> BackupError:
     return BackupError("This is not a Moneylyzer backup file.")
+
+
+def _too_large() -> BackupError:
+    return BackupError("The backup is too large to import.")
 
 
 def is_encrypted(file: bytes) -> bool:
@@ -164,32 +228,46 @@ def _decompress(gz: bytes) -> bytes:
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(gz)) as fh:
             raw = fh.read(MAX_PAYLOAD_BYTES + 1)
-    except (OSError, EOFError):
-        raise _expected() from None
+    except (OSError, EOFError, zlib.error):
+        raise _not_a_backup() from None
     if len(raw) > MAX_PAYLOAD_BYTES:
-        raise BackupError("The backup is too large to import.")
+        raise _too_large()
     return raw
 
 
-def _decrypt(file: bytes, password: str | None) -> bytes:
+def _json(raw: bytes):
+    # brackets inside strings are counted too, which only errs towards refusing
+    if raw.count(b"[") + raw.count(b"{") > MAX_CONTAINERS:
+        raise _too_large()
     try:
-        envelope = json.loads(file)
-    except (ValueError, UnicodeDecodeError):
-        raise _expected() from None
+        return json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise _not_a_backup() from None
+
+
+def _check_version(version) -> None:
+    if not isinstance(version, int) or isinstance(version, bool):
+        raise _not_a_backup()
+    if version > VERSION:
+        raise BackupError("This backup was made by a newer version of Moneylyzer. Update this one first.")
+
+
+def _decrypt(file: bytes, password: str | None) -> bytes:
+    envelope = _json(file)
     if not isinstance(envelope, dict) or envelope.get("format") != FORMAT or envelope.get("encrypted") is not True:
-        raise _expected()
+        raise _not_a_backup()
     _check_version(envelope.get("version"))
     if password is None:
         raise PasswordNeeded("This backup is encrypted: enter its password.")
     try:
-        n, r, p = int(envelope["n"]), int(envelope["r"]), int(envelope["p"])
+        n, r, p = envelope["n"], envelope["r"], envelope["p"]
         salt = base64.b64decode(envelope["salt"], validate=True)
         nonce = base64.b64decode(envelope["nonce"], validate=True)
         ciphertext = base64.b64decode(envelope["ciphertext"], validate=True)
     except (KeyError, TypeError, ValueError):
-        raise _expected() from None
-    if (envelope.get("kdf") != "scrypt" or n < 2 ** 14 or n & (n - 1) or not 1 <= r <= 16 or not 1 <= p <= 16
-            or 128 * r * n > MAX_SCRYPT_MEMORY or len(salt) < 16 or len(nonce) != 12):
+        raise _not_a_backup() from None
+    if (envelope.get("kdf") != "scrypt" or type(n) is not int or type(r) is not int or type(p) is not int
+            or n != SCRYPT_N or r != SCRYPT_R or p not in ACCEPTED_SCRYPT_P or len(salt) < 16 or len(nonce) != 12):
         raise BackupError("This backup's encryption settings are not supported.")
     header = {k: v for k, v in envelope.items() if k != "ciphertext"}
     try:
@@ -198,44 +276,40 @@ def _decrypt(file: bytes, password: str | None) -> bytes:
         raise BackupError("Wrong password, or the file was changed after it was saved.") from None
 
 
-def _check_version(version) -> None:
-    if not isinstance(version, int) or isinstance(version, bool):
-        raise BackupError("This is not a Moneylyzer backup file.")
-    if version > VERSION:
-        raise BackupError("This backup was made by a newer version of Moneylyzer. Update this one first.")
-
-
 def _valid_value(value, declared: str) -> bool:
     if value is None:
         return True
     if isinstance(value, bool):
         return False
     if declared in ("REAL", "INTEGER"):
-        return isinstance(value, (int, float))
+        return isinstance(value, (int, float)) and math.isfinite(value)
     return isinstance(value, str)
 
 
 def _check_tables(doc: dict) -> tuple[tuple[str, ...], dict[str, dict]]:
+    """Shape and types against the live schema: known tables of the listed parts, known columns, plain values."""
     parts = doc.get("parts")
-    if not isinstance(parts, list) or not parts or any(p not in PARTS for p in parts) or len(set(parts)) != len(parts):
+    if (not isinstance(parts, list) or not parts or not all(isinstance(p, str) for p in parts)
+            or any(p not in PARTS for p in parts) or len(set(parts)) != len(parts)):
         raise BackupError("This backup lists no data or settings.")
     parts = tuple(p for p in PARTS if p in parts)
     allowed = {t for p in parts for t in PARTS[p]}
     tables = doc.get("tables")
     if not isinstance(tables, dict):
-        raise BackupError("This is not a Moneylyzer backup file.")
+        raise _not_a_backup()
     with db.connect() as conn:
         schema = {t: _columns(conn, t) for t in allowed}
     for name, table in tables.items():
         if name not in allowed:
-            raise BackupError(f"The backup has a table this import doesn't take: {name}.")
+            raise BackupError(f"The backup has a table this import doesn't take: {str(name)[:40]}.")
         if not isinstance(table, dict) or not isinstance(table.get("columns"), list) or not isinstance(table.get("rows"), list):
             raise BackupError(f"The backup's {name} table can't be read.")
         cols = table["columns"]
+        if not cols or not all(isinstance(c, str) for c in cols) or len(set(cols)) != len(cols):
+            raise BackupError(f"The backup's {name} table has unreadable column names.")
         unknown = [c for c in cols if c not in schema[name]]
-        if unknown or len(set(cols)) != len(cols) or not cols:
-            raise BackupError(f"The backup's {name} table has columns this version doesn't know: "
-                              f"{', '.join(map(str, unknown)) or 'duplicates'}.")
+        if unknown:
+            raise BackupError(f"The backup's {name} table has columns this version doesn't know: {', '.join(unknown)[:80]}.")
         for row in table["rows"]:
             if not isinstance(row, list) or len(row) != len(cols):
                 raise BackupError(f"A row of the backup's {name} table doesn't match its columns.")
@@ -247,32 +321,190 @@ def _check_tables(doc: dict) -> tuple[tuple[str, ...], dict[str, dict]]:
     return parts, tables
 
 
-def read(file: bytes, password: str | None = None) -> Backup:
-    """Parse and check a backup file without touching the database."""
-    if len(file) > MAX_FILE_BYTES:
-        raise BackupError("The backup is too large to import.")
-    encrypted = is_encrypted(file)
-    raw = _decompress(_decrypt(file, password) if encrypted else file)
+# ---- per-row rules: the same limits the app's forms and CSV imports apply
+def _text(max_len: int, required: bool = False):
+    def check(v):
+        return (v is None and not required) or (isinstance(v, str) and (v.strip() or not required) and len(v) <= max_len)
+    return check
+
+
+def _currency(required: bool = False):
+    def check(v):
+        return (v is None and not required) or (isinstance(v, str) and bool(CURRENCY_RE.fullmatch(v)))
+    return check
+
+
+def _date(v) -> bool:
+    if not isinstance(v, str) or not DATE_RE.fullmatch(v):
+        return False
     try:
-        doc = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
-        raise _expected() from None
+        datetime.strptime(v, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def _json_list(v) -> bool:
+    try:
+        return isinstance(v, str) and isinstance(json.loads(v), list)
+    except (ValueError, RecursionError):
+        return False
+
+
+_STAMP = _text(40)
+ROW_RULES = {
+    "instruments": {"instrument_id": _text(64, True), "name": _text(200, True), "currency": _currency(True),
+                    "market_symbol": _text(64), "notes": _text(1000), "updated_at": _STAMP},
+    "lots": {"instrument_id": _text(64, True), "buy_date": _date, "paid_currency": _currency(), "notes": _text(500),
+             "platform": _text(60)},
+    "prices": {"instrument_id": _text(64, True), "date": _date, "currency": _currency(), "source": _text(40)},
+    "fx_usd": {"currency": _currency(True), "date": _date, "source": _text(40)},
+    "ai_conversations": {"id": _text(64, True), "title": _text(200), "provider_id": _text(32), "model": _text(200),
+                         "created_at": _STAMP, "updated_at": _STAMP, "messages": _json_list},
+    "ai_providers": {"name": _text(80, True), "created_at": _STAMP},
+}
+
+
+def _rows(table: dict) -> list[dict]:
+    return [dict(zip(table["columns"], row)) for row in table["rows"]]
+
+
+def _set_rows(table: dict, rows: list[dict]) -> None:
+    cols = list(dict.fromkeys(c for r in rows for c in r)) or table["columns"]
+    table["columns"] = cols
+    table["rows"] = [[r.get(c) for c in cols] for r in rows]
+
+
+def _live_choices() -> tuple[int, ...]:
+    try:
+        from server.live import LIVE_CHOICES
+        return tuple(LIVE_CHOICES)
+    except ImportError:
+        return (15, 30, 60, 120, 300, 900)
+
+
+def _check_app_settings(table: dict) -> None:
+    rows = [r for r in _rows(table) if r.get("key") not in PER_INSTANCE_SETTINGS]
+    for r in rows:
+        key, value = r.get("key"), r.get("value")
+        if key not in APP_SETTING_KEYS:
+            raise BackupError(f"The backup has a setting this version doesn't know: {str(key)[:40]}.")
+        if key == "base_currency" and not (isinstance(value, str) and CURRENCY_RE.fullmatch(value)):
+            raise BackupError("The backup's reporting currency is not a currency code.")
+        if key == "live_seconds" and not (isinstance(value, str) and value.isdigit() and int(value) in _live_choices()):
+            raise BackupError("The backup's live update interval is not one this version offers.")
+    _set_rows(table, rows)
+
+
+def _check_ui_prefs(table: dict) -> None:
+    for r in _rows(table):
+        try:
+            if prefs.validate(r.get("key"), json.loads(r.get("value") or "null")) is None:
+                raise prefs.PrefsError("empty")
+        except (ValueError, TypeError, RecursionError):
+            raise BackupError(f"The backup has a display setting this version doesn't accept: {str(r.get('key'))[:40]}.") from None
+
+
+def _check_ai_settings(table: dict) -> None:
+    rows = []
+    for r in _rows(table):
+        key, value = r.get("key"), r.get("value")
+        if key not in AI_SETTING_KEYS:
+            raise BackupError(f"The backup has an AI setting this version doesn't know: {str(key)[:40]}.")
+        try:
+            if key == "persona":
+                value = clean_persona(value or "")
+                if not value:
+                    continue
+            elif key == "preferences":
+                parsed = json.loads(value)
+                if not isinstance(parsed, dict):
+                    raise ValueError
+                value = json.dumps(normalize_preferences(parsed))
+            elif key == "rules":
+                parsed = json.loads(value)
+                if not isinstance(parsed, list):
+                    raise ValueError
+                value = json.dumps(normalize_rules(parsed))
+            elif value != "1":
+                raise ValueError
+        except (ValueError, TypeError, RecursionError):
+            raise BackupError(f"The backup's AI setting {key} can't be read.") from None
+        rows.append({**r, "value": value})
+    _set_rows(table, rows)
+
+
+def _check_providers(table: dict) -> None:
+    """Each model as the Settings form would accept it. Models come in at relative detail: full detail (amounts,
+    dates, platforms) is switched on again here, with its own confirmation, never by a file."""
+    rows, defaults = [], 0
+    for r in _rows(table):
+        pid = r.get("id")
+        if not isinstance(pid, str) or not PROVIDER_ID_RE.fullmatch(pid):
+            raise BackupError("A model in the backup has an id this version doesn't accept.")
+        if pid == BUILTIN_PROVIDER and (r.get("kind") != "claude_code" or (r.get("base_url") or "")):
+            raise BackupError("The backup changes the built-in Claude login model, which can't be moved.")
+        if r.get("kind") not in KINDS:
+            raise BackupError(f"A model in the backup has an unknown provider type: {str(r.get('kind'))[:30]}.")
+        p = Provider(id=pid, name=str(r.get("name") or ""), kind=r["kind"], model=r.get("model") or "",
+                     base_url=(r.get("base_url") or "").strip(), data_level="relative",
+                     web_research=bool(r.get("web_research")), effort=r.get("effort") or "high")
+        try:
+            validate_provider(p)
+        except LLMError as exc:
+            raise BackupError(f"The model \"{p.name[:40]}\" in the backup: {exc}") from None
+        if r.get("is_default") not in (None, 0, 1) or r.get("web_research") not in (None, 0, 1):
+            raise BackupError("A model in the backup has an unreadable switch.")
+        defaults += r.get("is_default") == 1
+        rows.append({**r, "base_url": p.base_url, "data_level": "relative"})
+    if defaults > 1:
+        raise BackupError("The backup marks more than one model as the default.")
+    _set_rows(table, rows)
+
+
+def _check_rows(tables: dict[str, dict]) -> None:
+    for name, table in tables.items():
+        rules = ROW_RULES.get(name, {})
+        for row in _rows(table):
+            for col, check in rules.items():
+                if col in row and not check(row[col]):
+                    raise BackupError(f"The backup's {name} table has an invalid {col} value.")
+    for name, check in (("app_settings", _check_app_settings), ("ui_prefs", _check_ui_prefs),
+                        ("ai_settings", _check_ai_settings), ("ai_providers", _check_providers)):
+        if name in tables:
+            check(tables[name])
+
+
+def _check_secrets(stored) -> dict[str, str]:
+    if not isinstance(stored, dict):
+        raise BackupError("The backup's API keys can't be read.")
+    for name, key in stored.items():
+        if not (isinstance(name, str) and SECRET_NAME_RE.fullmatch(name) and isinstance(key, str)
+                and len(key) <= 500 and KEY_RE.fullmatch(key)):
+            raise BackupError("The backup's API keys can't be read.")
+    return {name: key.strip() for name, key in stored.items()}
+
+
+def _read(file: bytes, password: str | None) -> Backup:
+    if len(file) > MAX_FILE_BYTES:
+        raise _too_large()
+    encrypted = is_encrypted(file)
+    doc = _json(_decompress(_decrypt(file, password) if encrypted else file))
     if not isinstance(doc, dict) or doc.get("format") != FORMAT:
-        raise _expected()
+        raise _not_a_backup()
     _check_version(doc.get("version"))
     parts, tables = _check_tables(doc)
-    stored = doc.get("secrets") or {}
-    if not encrypted:
-        stored = {}  # a key is never taken from a plain file, whatever it says
-    if not isinstance(stored, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in stored.items()):
-        raise BackupError("The backup's API keys can't be read.")
-    if "app_settings" in tables:
-        t = tables["app_settings"]
-        key_at = t["columns"].index("key") if "key" in t["columns"] else None
-        if key_at is not None:
-            t["rows"] = [r for r in t["rows"] if r[key_at] not in PER_INSTANCE_SETTINGS]
-    return Backup(parts=parts, tables=tables, created_at=str(doc.get("created_at", "")),
-                  app_version=str(doc.get("app_version", "")), encrypted=encrypted, secrets=stored)
+    _check_rows(tables)
+    # a key is never taken from a plain file, whatever it says
+    stored = _check_secrets(doc.get("secrets") or {}) if encrypted else {}
+    return Backup(parts=parts, tables=tables, created_at=str(doc.get("created_at", ""))[:40],
+                  app_version=str(doc.get("app_version", ""))[:40], encrypted=encrypted, secrets=stored)
+
+
+def read(file: bytes, password: str | None = None) -> Backup:
+    """Parse and check a backup file without touching the database."""
+    with _exclusive():
+        return _read(file, password)
 
 
 # ---------------------------------------------------------------- import, restore points, undo
@@ -281,9 +513,16 @@ def _restore_dir() -> Path:
 
 
 def _write_private(path: Path, content: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    """Owner-only, and whole or not at all: a crash mid-write must not leave a truncated restore point."""
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(content)
+    os.replace(tmp, path)
+
+
+def _keys_path(point: Path) -> Path:
+    return point.with_suffix(".secrets.json")
 
 
 def _save_restore_point(parts: tuple[str, ...]) -> Path:
@@ -292,15 +531,14 @@ def _save_restore_point(parts: tuple[str, ...]) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = folder / f"{stamp}-{'+'.join(parts)}.moneylyzer"
-    doc = _payload(parts, with_secrets=False)
-    _write_private(path, gzip.compress(json.dumps(doc, separators=(",", ":")).encode(), mtime=0))
-    if "settings" in parts:
-        _write_private(path.with_suffix(".secrets.json"), json.dumps(secrets_store.all_items()).encode())
+    if "settings" in parts:  # an import of settings can drop keys (a moved model); undo brings them back
+        _write_private(_keys_path(path), json.dumps(secrets_store.all_items()).encode())
+    _write_private(path, _gzip(_payload(parts, with_secrets=False)))
     return path
 
 
 def _remove_point(path: Path) -> None:
-    for p in (path, path.with_suffix(".secrets.json")):
+    for p in (path, _keys_path(path)):
         p.unlink(missing_ok=True)
 
 
@@ -309,21 +547,33 @@ def _points() -> list[Path]:
     return sorted(folder.glob("*.moneylyzer"), reverse=True) if folder.is_dir() else []
 
 
+def _point_time(path: Path) -> datetime | None:
+    match = re.match(r"(\d{8}T\d{6})\d*Z-", path.name)
+    if not match:
+        return None
+    return datetime.strptime(match.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+
+
 def _prune() -> None:
-    for old in _points()[RESTORE_POINTS_KEPT:]:
-        _remove_point(old)
+    oldest = datetime.now(timezone.utc) - timedelta(days=RESTORE_POINT_DAYS)
+    for i, path in enumerate(_points()):
+        when = _point_time(path)
+        if i >= RESTORE_POINTS_KEPT or when is None or when < oldest:
+            _remove_point(path)
+
+
+def _point_info(path: Path) -> dict | None:
+    when = _point_time(path)
+    parts = path.name.rsplit("-", 1)[-1].removesuffix(".moneylyzer").split("+")
+    if when is None or not all(p in PARTS for p in parts):
+        return None
+    return {"created_at": when.strftime("%Y-%m-%dT%H:%M:%SZ"), "parts": parts}
 
 
 def restore_point() -> dict | None:
     """The newest restore point: when it was saved and which parts it holds, or None."""
-    points = _points()
-    if not points:
-        return None
-    match = re.match(r"(\d{8}T\d{6})\d*Z-(.+)\.moneylyzer$", points[0].name)
-    if not match:
-        return None
-    when = datetime.strptime(match.group(1), "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
-    return {"created_at": when.strftime("%Y-%m-%dT%H:%M:%SZ"), "parts": match.group(2).split("+")}
+    _prune()
+    return next((info for info in map(_point_info, _points()) if info), None)
 
 
 def _clear(conn, table: str) -> None:
@@ -337,7 +587,7 @@ def _clear(conn, table: str) -> None:
 def _insert(conn, table: str, data: dict) -> None:
     cols = data["columns"]
     if data["rows"]:
-        # table and column names were checked against the live schema in read()
+        # table and column names were checked against the live schema in _check_tables
         conn.executemany(f"INSERT INTO {table}({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", data["rows"])
 
 
@@ -355,6 +605,7 @@ def _apply(b: Backup, parts: tuple[str, ...]) -> None:
     """Replace `parts` with the backup's tables in one transaction: any broken rule leaves the database as it was."""
     try:
         with db.connect() as conn:
+            conn.execute("PRAGMA secure_delete = ON")  # replaced rows (old conversations) don't linger in free pages
             for part in parts:
                 # delete children first (lots and prices reference instruments), then insert parents first
                 for table in reversed(PARTS[part]):
@@ -363,54 +614,77 @@ def _apply(b: Backup, parts: tuple[str, ...]) -> None:
                     _insert(conn, table, b.tables[table])
             if "data" in parts:
                 _check_sales(conn)
-    except Exception as exc:
-        if isinstance(exc, BackupError):
-            raise
-        raise BackupError(f"The backup breaks a rule of this database ({exc}). Nothing was imported.") from None
+    except BackupError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a constraint the file breaks: reported, nothing written
+        raise BackupError(f"The backup breaks a rule of this database ({str(exc)[:120]}). Nothing was imported.") from None
+
+
+def _bindings() -> dict[str, tuple[str, str]]:
+    """Where each model sends its key: provider type and base URL (as advisor._same_place compares them)."""
+    with db.connect() as conn:
+        return {r["id"]: (r["kind"], (r["base_url"] or "").strip().rstrip("/").lower())
+                for r in conn.execute("SELECT id, kind, base_url FROM ai_providers")}
+
+
+def _drop_moved_keys(before: dict, after: dict) -> None:
+    """A kept key stays only for a model that existed before and still points to the same place: a file must not
+    move a saved key to another address (the rule advisor.save_provider enforces for the form)."""
+    for name in secrets_store.all_items():
+        pid = name.removeprefix("provider:")
+        if before.get(pid) is None or before.get(pid) != after.get(pid):
+            secrets_store.delete(name)
 
 
 def _after_import() -> None:
-    from analyzer import advisor  # the built-in subscription provider must always exist
+    from analyzer import advisor  # the built-in subscription provider and a default model must always exist
     advisor.init_tables()
 
 
-def import_bytes(file: bytes, password: str | None, parts, *, keep_restore_point: bool = True) -> dict:
+def import_bytes(file: bytes, password: str | None, parts) -> dict:
     """Check the whole file, save a restore point, then replace the chosen parts. Returns the file's summary."""
-    b = read(file, password)
     chosen = tuple(p for p in PARTS if p in set(parts or ()))
     if not chosen:
         raise BackupError("Tick data, settings or both to import.")
-    missing = [p for p in chosen if p not in b.parts]
-    if missing:
-        raise BackupError(f"This backup has no {' or '.join(missing)}.")
-    point = _save_restore_point(chosen) if keep_restore_point else None
-    try:
-        _apply(b, chosen)
-    except BackupError:
-        if point:
+    with _exclusive():
+        b = _read(file, password)
+        missing = [p for p in chosen if p not in b.parts]
+        if missing:
+            raise BackupError(f"This backup has no {' or '.join(missing)}.")
+        before = _bindings() if "settings" in chosen else {}
+        point = _save_restore_point(chosen)
+        try:
+            _apply(b, chosen)
+        except BackupError:
             _remove_point(point)
-        raise
-    if "settings" in chosen and b.keys_included:
-        # keys come only from an encrypted file that has some; otherwise the ones saved here stay
-        secrets_store.replace_all(b.secrets)
-    _after_import()
-    if point:
+            raise
+        if "settings" in chosen:
+            if b.keys_included:
+                secrets_store.replace_all(b.secrets)  # the file's own keys, for the file's own models
+            else:
+                _drop_moved_keys(before, _bindings())
+        _after_import()
         _prune()
     return {**b.summary(), "parts": list(chosen)}
 
 
 def undo() -> dict:
-    """Bring back the state saved before the last import, then forget that restore point."""
-    points = _points()
-    if not points:
-        raise BackupError("There is no import to undo.")
-    path = points[0]
-    info = restore_point()
-    b = read(path.read_bytes())
-    _apply(b, b.parts)
-    keys = path.with_suffix(".secrets.json")
-    if keys.exists():
-        secrets_store.replace_all(json.loads(keys.read_text(encoding="utf-8")))
-    _after_import()
-    _remove_point(path)
-    return info or {"parts": list(b.parts)}
+    """Bring back the state saved before the last import. One step only: every restore point is then removed,
+    so the next Undo can't silently roll back an older import and the weeks of changes since."""
+    with _exclusive():
+        for path in _points():
+            info = _point_info(path)
+            try:
+                b = _read(path.read_bytes(), None)
+            except (BackupError, OSError):
+                _remove_point(path)  # a damaged point (a crash mid-write before writes were atomic): skip it
+                continue
+            _apply(b, b.parts)
+            keys = _keys_path(path)
+            if keys.exists():
+                secrets_store.replace_all(json.loads(keys.read_text(encoding="utf-8")))
+            _after_import()
+            for old in _points():
+                _remove_point(old)
+            return info or {"parts": list(b.parts), "created_at": ""}
+    raise BackupError("There is no import to undo.")

@@ -560,6 +560,8 @@ export interface BackupSummary {
   keys_included: boolean;
   /** Rows per table: instruments, lots, prices, ... */
   counts: Record<string, number>;
+  /** The AI models a settings backup brings (they come in at relative detail). */
+  providers: { name: string; kind: string; model: string; base_url: string; default: boolean }[];
 }
 
 /** The state saved before the last import, which Undo brings back. */

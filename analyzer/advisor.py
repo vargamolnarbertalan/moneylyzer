@@ -27,7 +27,7 @@ import pandas as pd
 from analyzer import attachments, db, proposals, research, risk, secrets_store, symbols
 from analyzer.engine import analyze_history
 from analyzer.llm import LLMError, Provider, applied_effort, complete, takes_effort, validate
-from analyzer.persona import DEFAULT_PERSONA, compose_system_prompt, normalize_preferences, normalize_rules
+from analyzer.persona import DEFAULT_PERSONA, clean_persona, compose_system_prompt, normalize_preferences, normalize_rules
 
 BUILTIN_ID = "claude-login"
 MAX_HISTORY_TURNS = 12
@@ -338,11 +338,11 @@ def save_settings(persona: str | None, preferences: dict | None, rules: list[str
             if normalize_rules(json.loads(row[0]) if row else []) != normalize_rules(rules_expected):
                 raise RulesConflict("Your rules were changed on another device or tab. They have been reloaded; try again.")
         if persona is not None:
-            text = persona.encode("utf-8", "ignore").decode("utf-8").strip()  # drop lone surrogates
+            text = clean_persona(persona)  # no lone surrogates or invisible characters, at most 20000 characters
             if not text or text == DEFAULT_PERSONA.strip():
                 conn.execute("DELETE FROM ai_settings WHERE key='persona'")
             else:
-                conn.execute("INSERT INTO ai_settings VALUES ('persona', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (text[:20000],))
+                conn.execute("INSERT INTO ai_settings VALUES ('persona', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (text,))
         if preferences is not None:
             # merged over the stored ones: a save that lacks a key (an older tab, a partial update) keeps it
             row = conn.execute("SELECT value FROM ai_settings WHERE key='preferences'").fetchone()
