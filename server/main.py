@@ -17,14 +17,14 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import pandas as pd
-from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.requests import cookie_parser
 
-from analyzer import advisor, attachments, db, llm, prefs, proposals, research, symbols
+from analyzer import advisor, attachments, backup, db, llm, prefs, proposals, research, symbols
 from analyzer.persona import MAX_RULE_CHARS, MAX_RULES
 from analyzer.engine import analyze_history, bootstrap_scenarios, latest_price_currency, realized_by_sale
 from analyzer.portfolio import RateBook, intraday_value_history, value_history
@@ -52,6 +52,8 @@ MAX_JSON_BODY = 1024 * 1024
 # the 4 MB the history always had, plus up to 6 MB of attachments base64-encoded (8 MB) and JSON overhead
 MAX_ASK_BODY = 13 * 1024 * 1024
 MAX_MULTIPART_BODY = MAX_UPLOAD_BYTES + 1024 * 1024
+BACKUP_UPLOADS = ("/api/backup/preview", "/api/backup/import")
+MAX_BACKUP_BODY = backup.MAX_FILE_BYTES + 1024 * 1024
 DEFAULT_DONATE_URL = "https://revolut.me/vargamolnarb"
 
 
@@ -83,9 +85,11 @@ def _signed_in(headers: dict) -> bool:
 def _body_limit(path: str, headers: dict) -> int:
     """The larger limits also need a session: those routes refuse anyone without one anyway, and an
     anonymous client must not make the server parse megabytes before the login check runs."""
-    big = path.startswith("/api/import/") or path == "/api/advisor/ask"
+    big = path.startswith("/api/import/") or path == "/api/advisor/ask" or path in BACKUP_UPLOADS
     if not big or not _signed_in(headers):
         return MAX_JSON_BODY
+    if path in BACKUP_UPLOADS:
+        return MAX_BACKUP_BODY
     return MAX_MULTIPART_BODY if path.startswith("/api/import/") else MAX_ASK_BODY
 
 
@@ -793,11 +797,106 @@ def template(kind: Literal["holdings", "lots", "prices"], user: str = Depends(au
                     headers={"Content-Disposition": f'attachment; filename="{kind}_template.csv"'})
 
 
-@app.get("/api/backup")
-def backup(user: str = Depends(auth.require_user)):
-    advisor.purge_conversations()  # expired AI conversations never reach a backup
-    return Response(db.backup_bytes(), media_type="application/x-sqlite3",
-                    headers={"Content-Disposition": 'attachment; filename="investment_analyzer_backup.sqlite3"'})
+# ---------------------------------------------------------------- backup & restore
+class ExportBody(BaseModel):
+    data: bool = False
+    settings: bool = False
+    password: str | None = Field(default=None, max_length=1024)
+    # the sign-in password again: AI API keys leave the server only for someone who knows it, not for any session
+    account_password: str | None = Field(default=None, max_length=1024)
+
+
+def _parts(text: str) -> list[str]:
+    parts = [p.strip() for p in (text or "").split(",") if p.strip()]
+    if not parts or any(p not in backup.PARTS for p in parts):
+        raise HTTPException(400, "Tick data, settings or both to import.")
+    return parts
+
+
+async def _read_backup(file: UploadFile) -> bytes:
+    raw = await file.read(backup.MAX_FILE_BYTES + 1)
+    if len(raw) > backup.MAX_FILE_BYTES:
+        raise HTTPException(413, "The backup is larger than 50 MB.")
+    return raw
+
+
+async def _after_restore() -> None:
+    """The import is committed: rebuild from stored data now, and fetch quotes and histories for the holdings
+    on the live loop's next pass rather than inside this request (a fresh server could pass a proxy timeout).
+    A failure here must not report a committed import as failed."""
+    try:
+        await hub.recompute()
+        ids = await asyncio.to_thread(lambda: list(db.get_instruments()["instrument_id"].astype(str)))
+        for instrument_id in ids:
+            hub.request_refresh(instrument_id)
+    except Exception:  # noqa: BLE001 - logged; the live loop retries on its own
+        log.exception("refresh after a backup import failed")
+
+
+@app.post("/api/backup/export")
+async def backup_export(body: ExportBody, request: Request, user: str = Depends(auth.require_user)):
+    include_keys = False
+    if body.password and body.settings:
+        if not body.account_password:
+            raise HTTPException(400, "Enter your sign-in password to include the AI API keys.")
+        await asyncio.to_thread(auth.confirm_password, user, body.account_password, auth.client_ip(request))
+        include_keys = True
+    await asyncio.to_thread(advisor.purge_conversations)  # expired AI conversations never reach a backup
+    try:
+        file = await asyncio.to_thread(backup.export_bytes, data=body.data, settings=body.settings,
+                                       password=body.password or None, include_keys=include_keys)
+    except backup.BackupError as exc:
+        raise HTTPException(400, str(exc)) from None
+    log.info("backup exported by %s: data=%s settings=%s encrypted=%s", user, body.data, body.settings, bool(body.password))
+    name = f"moneylyzer-{pd.Timestamp.now().strftime('%Y-%m-%d')}.moneylyzer"
+    return Response(file, media_type="application/octet-stream",
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.post("/api/backup/preview")
+async def backup_preview(file: UploadFile = File(...), password: str | None = Form(default=None, max_length=1024),
+                         user: str = Depends(auth.require_user)):
+    raw = await _read_backup(file)
+    try:
+        parsed = await asyncio.to_thread(backup.read, raw, password or None)
+    except backup.PasswordNeeded:
+        return {"needs_password": True}
+    except backup.BackupError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return jsonable(parsed.summary())
+
+
+@app.post("/api/backup/import")
+async def backup_import(file: UploadFile = File(...), password: str | None = Form(default=None, max_length=1024),
+                        parts: str = Form(default=""), user: str = Depends(auth.require_user)):
+    raw = await _read_backup(file)
+    chosen = _parts(parts)
+    try:
+        result = await asyncio.to_thread(backup.import_bytes, raw, password or None, chosen)
+    except backup.BackupError as exc:
+        raise HTTPException(400, str(exc)) from None
+    log.info("backup imported by %s: %s", user, ",".join(result["parts"]))
+    await _after_restore()
+    return jsonable(result)
+
+
+@app.get("/api/backup/restore-point")
+def backup_restore_point(user: str = Depends(auth.require_user)):
+    try:
+        return {"point": backup.restore_point()}
+    except backup.BackupError:  # another backup operation holds the lock: the page shows no Undo for now
+        return {"point": None}
+
+
+@app.post("/api/backup/undo")
+async def backup_undo(user: str = Depends(auth.require_user)):
+    try:
+        result = await asyncio.to_thread(backup.undo)
+    except backup.BackupError as exc:
+        raise HTTPException(400, str(exc)) from None
+    log.info("backup import undone by %s: %s", user, ",".join(result["parts"]))
+    await _after_restore()
+    return jsonable(result)
 
 
 # ---------------------------------------------------------------- Claude

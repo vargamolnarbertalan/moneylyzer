@@ -173,6 +173,18 @@ def logout(token: str | None) -> None:
             conn.execute("DELETE FROM app_sessions WHERE token_hash = ?", (_token_hash(token),))
 
 
+def confirm_password(username: str, password: str, ip: str) -> None:
+    """The signed-in user's password again, before something a stolen session alone must not do (exporting the AI
+    API keys). Counted with the sign-in attempts, so it can't be guessed faster than the login form allows."""
+    if _rate_limited(ip):
+        raise HTTPException(429, "Too many failed attempts. Wait 5 minutes.")
+    with db.connect() as conn:
+        row = conn.execute("SELECT pw_hash FROM app_users WHERE username = ?", (username,)).fetchone()
+    if not row or not verify_password(password, row["pw_hash"]):
+        _record_failure(ip)
+        raise HTTPException(403, "Your sign-in password is wrong.")
+
+
 def change_password(username: str, old: str, new: str, keep_token: str | None) -> None:
     with db.connect() as conn:
         row = conn.execute("SELECT pw_hash FROM app_users WHERE username = ?", (username,)).fetchone()

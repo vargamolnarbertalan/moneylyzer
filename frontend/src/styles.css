@@ -652,6 +652,7 @@ code {
 }
 .big {
   font: 700 clamp(28px, 3.4vw, 44px) / 1.1 var(--num);
+  font-variant-numeric: tabular-nums; /* the font shorthand resets body's; .fit's --glyph assumes it */
   letter-spacing: -0.02em;
   margin: 6px 0 4px;
   overflow-wrap: anywhere;
@@ -666,8 +667,25 @@ code {
 }
 .mid {
   font: 650 24px / 1.2 var(--num);
+  font-variant-numeric: tabular-nums; /* as .big */
   margin: 6px 0 2px;
   overflow-wrap: break-word;
+}
+/* A number slot measures against the box that holds it (the card). A <Fit> value whose longest unbreakable
+   piece (--run characters; the thousands separators don't break) would be wider than that box shrinks, down
+   to 14px, instead of breaking between digits; one that fits keeps the slot's size. Below 14px the slot's
+   overflow-wrap is the last resort. The box needs a width that doesn't come from its content (a grid track,
+   a block): a container sized by its content (inline-block, fit-content, a flex item with auto basis)
+   collapses to zero, so add a new kind of slot holder here explicitly rather than matching any parent. */
+.card:has(> .big, > .mid),
+.risk-kpis > * {
+  container-type: inline-size;
+}
+.fit {
+  font-size: min(1em, max(14px, calc(100cqi / (var(--run, 1) * var(--glyph)))));
+  /* Width of one character in em. Tabular digits, signs and separators in var(--num) measured 0.50-0.55 on
+     Windows (Segoe UI); the rest is room for other platforms' fonts (SF Pro, Roboto). */
+  --glyph: 0.6;
 }
 .sub {
   font-size: 12.5px;
@@ -1670,6 +1688,13 @@ a.chip-link:hover {
   align-content: start;
   min-width: 0;
 }
+/* A fieldset used as a .field (a group of tickboxes with a legend): no browser box around it. */
+fieldset.field {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
 .field > label,
 .field > .lbl {
   font-size: 12.5px;
@@ -2585,9 +2610,12 @@ input[type="radio"],
     transform: scale(0.95) rotate(6deg);
   }
 }
-/* A phrase that must not break in the middle ("vs. what you paid"). */
+/* A phrase that should not break in the middle ("vs. what you paid"). As an inline-block it moves to the
+   next line as one unit; it wraps inside only when the phrase alone is wider than its container. Plain
+   nowrap would push a long phrase past the edge of a narrow card (backlog M-14). */
 .keep {
-  white-space: nowrap;
+  display: inline-block;
+  max-width: 100%;
 }
 /* A folded editor (Settings → persona): the summary is a pill button with the current state. */
 .fold {
