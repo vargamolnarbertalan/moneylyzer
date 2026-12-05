@@ -34,6 +34,7 @@ function ExportCard() {
   const [encrypt, setEncrypt] = useState(false);
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [account, setAccount] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
@@ -42,16 +43,17 @@ function ExportCard() {
     e.preventDefault();
     setError(null);
     setSaved(null);
-    const problem = exportProblem({ data, settings, encrypt, password, confirm });
+    const problem = exportProblem({ data, settings, encrypt, password, confirm, account });
     if (problem) return setError(problem);
     setBusy(true);
     try {
-      const { blob, disposition } = await endpoints.backupExport(data, settings, encrypt ? password : null);
+      const { blob, disposition } = await endpoints.backupExport(data, settings, encrypt ? password : null, encrypt && settings ? account : null);
       const name = fileNameFrom(disposition, localISODate());
       saveFile(blob, name);
       setSaved(name);
       setPassword("");
       setConfirm("");
+      setAccount("");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -103,6 +105,15 @@ function ExportCard() {
               <label htmlFor={`${uid}c`}>Password again</label>
               <input id={`${uid}c`} type="password" autoComplete="new-password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
             </div>
+            {settings && (
+              <div className="field">
+                <label htmlFor={`${uid}a`}>Your sign-in password</label>
+                <input id={`${uid}a`} type="password" autoComplete="current-password" value={account} onChange={(e) => setAccount(e.target.value)} aria-describedby={`${uid}ah`} />
+                <span id={`${uid}ah`} className="help">
+                  The one you sign in to Moneylyzer with. Asked before your AI API keys leave this server.
+                </span>
+              </div>
+            )}
           </>
         )}
         {settings && !encrypt && <Alert tone="info">This file won't include your AI API keys. After importing it, enter them again in Settings.</Alert>}

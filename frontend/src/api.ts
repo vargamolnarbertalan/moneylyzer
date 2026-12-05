@@ -702,8 +702,8 @@ export const endpoints = {
   acceptDisclaimer: (version: string) =>
     api.post<{ accepted_version: string | null; accepted_at: string | null }>("/api/disclaimer/accept", { version }),
   /** Backup & restore (pages/Backup.tsx): a password encrypts the file and adds the AI API keys. */
-  backupExport: (data: boolean, settings: boolean, password: string | null) =>
-    postForFile("/api/backup/export", { data, settings, password }),
+  backupExport: (data: boolean, settings: boolean, password: string | null, accountPassword: string | null) =>
+    postForFile("/api/backup/export", { data, settings, password, account_password: accountPassword }),
   backupPreview: (file: File, password: string | null) => {
     const form = new FormData();
     form.append("file", file);

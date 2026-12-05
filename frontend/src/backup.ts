@@ -13,6 +13,8 @@ export interface ExportForm {
   encrypt: boolean;
   password: string;
   confirm: string;
+  /** The sign-in password: needed (server-checked) before AI API keys go into an encrypted settings export. */
+  account: string;
 }
 
 /** Why the export can't run yet, or null when it can. */
@@ -21,6 +23,7 @@ export function exportProblem(f: ExportForm): string | null {
   if (!f.encrypt) return null;
   if (f.password.length < MIN_PASSWORD_LENGTH) return `Use a password of at least ${MIN_PASSWORD_LENGTH} characters.`;
   if (f.password !== f.confirm) return "The two passwords don't match.";
+  if (f.settings && !f.account) return "Enter your sign-in password to include the AI API keys.";
   return null;
 }
 

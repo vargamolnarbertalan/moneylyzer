@@ -42,7 +42,7 @@ class BackupApiTests(unittest.TestCase):
     def test_export_preview_import_round_trip(self):
         self.setup_account()
         self.seed()
-        r = self.export(data=True, settings=True, password="long password")
+        r = self.export(data=True, settings=True, password="long password", account_password="correct horse 1")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertRegex(r.headers["content-disposition"], r'attachment; filename="moneylyzer-\d{4}-\d{2}-\d{2}\.moneylyzer"')
         file = r.content
@@ -66,6 +66,21 @@ class BackupApiTests(unittest.TestCase):
         with db.connect() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM lots").fetchone()[0], 0)
         self.assertIsNone(self.client.get("/api/backup/restore-point").json()["point"])
+
+    def test_api_keys_leave_only_with_the_sign_in_password(self):
+        self.setup_account()
+        self.seed()
+        missing = self.export(data=False, settings=True, password="long password")
+        self.assertEqual(missing.status_code, 400)
+        self.assertIn("sign-in password", missing.json()["detail"])
+        self.assertEqual(self.export(data=False, settings=True, password="long password", account_password="nope").status_code, 403)
+        for _ in range(5):
+            self.export(data=False, settings=True, password="long password", account_password="nope")
+        limited = self.export(data=False, settings=True, password="long password", account_password="correct horse 1")
+        self.assertEqual(limited.status_code, 429)  # counted with the sign-in attempts
+        # data only, or a plain file, never needs it: no keys can be in those
+        self.assertEqual(self.export(data=True, settings=False, password="long password").status_code, 200)
+        self.assertEqual(self.export(data=False, settings=True).status_code, 200)
 
     def test_bad_requests_get_readable_400s(self):
         self.setup_account()

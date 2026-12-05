@@ -802,6 +802,8 @@ class ExportBody(BaseModel):
     data: bool = False
     settings: bool = False
     password: str | None = Field(default=None, max_length=1024)
+    # the sign-in password again: AI API keys leave the server only for someone who knows it, not for any session
+    account_password: str | None = Field(default=None, max_length=1024)
 
 
 def _parts(text: str) -> list[str]:
@@ -824,18 +826,25 @@ async def _after_restore() -> None:
     A failure here must not report a committed import as failed."""
     try:
         await hub.recompute()
+        ids = await asyncio.to_thread(lambda: list(db.get_instruments()["instrument_id"].astype(str)))
+        for instrument_id in ids:
+            hub.request_refresh(instrument_id)
     except Exception:  # noqa: BLE001 - logged; the live loop retries on its own
-        log.exception("recompute after a backup import failed")
-    for instrument_id in db.get_instruments()["instrument_id"].astype(str):
-        hub.request_refresh(instrument_id)
+        log.exception("refresh after a backup import failed")
 
 
 @app.post("/api/backup/export")
-async def backup_export(body: ExportBody, user: str = Depends(auth.require_user)):
+async def backup_export(body: ExportBody, request: Request, user: str = Depends(auth.require_user)):
+    include_keys = False
+    if body.password and body.settings:
+        if not body.account_password:
+            raise HTTPException(400, "Enter your sign-in password to include the AI API keys.")
+        await asyncio.to_thread(auth.confirm_password, user, body.account_password, auth.client_ip(request))
+        include_keys = True
     await asyncio.to_thread(advisor.purge_conversations)  # expired AI conversations never reach a backup
     try:
         file = await asyncio.to_thread(backup.export_bytes, data=body.data, settings=body.settings,
-                                       password=body.password or None)
+                                       password=body.password or None, include_keys=include_keys)
     except backup.BackupError as exc:
         raise HTTPException(400, str(exc)) from None
     log.info("backup exported by %s: data=%s settings=%s encrypted=%s", user, body.data, body.settings, bool(body.password))

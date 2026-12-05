@@ -49,7 +49,7 @@ class TempInstance(unittest.TestCase):
                          "VALUES ('AAPL', '2026-12-04', 255.1, 'USD', 'Yahoo Finance')")
             conn.execute("INSERT INTO fx_usd(currency, date, per_usd, source) VALUES ('HUF', '2026-12-04', 341.1, 'Yahoo')")
             conn.execute("INSERT INTO ai_conversations(id, title, created_at, updated_at, messages) "
-                         "VALUES ('c1', 'Rebalance?', '2026-12-01', '2026-12-01', '[]')")
+                         "VALUES ('conv-0001', 'Rebalance?', '2026-12-01 10:00:00', '2026-12-01 10:00:00', '[]')")
             conn.execute("INSERT INTO app_settings(key, value) VALUES ('base_currency', 'EUR'), ('live_seconds', '30'), "
                          "('disclaimer_accepted', '[]')")
             conn.execute("INSERT INTO ui_prefs(key, value) VALUES ('overview_range', '\"1Y\"')")
@@ -455,8 +455,7 @@ class SecurityTests(TempInstance):
                 self.refused(doc, key)
 
     def test_app_settings_and_ui_prefs_values_are_checked(self):
-        for table, key, value in (("app_settings", "base_currency", "../../x"), ("app_settings", "live_seconds", "7"),
-                                  ("ui_prefs", "overview_range", json.dumps("forever")), ("ui_prefs", "nope", "1")):
+        for table, key, value in (("app_settings", "base_currency", "../../x"), ("app_settings", "live_seconds", "7")):
             with self.subTest(key=key):
                 doc = self.plain(data=False)
                 t = doc["tables"][table]
@@ -474,8 +473,8 @@ class SecurityTests(TempInstance):
     # M3: rows the app could not read afterwards are refused
     def test_data_rows_are_checked(self):
         cases = (("prices", "date", "garbage"), ("lots", "buy_date", "not a date"), ("fx_usd", "date", "2026-13-40"),
-                 ("instruments", "currency", "us"), ("lots", "paid_currency", "dollar"), ("instruments", "name", "x" * 201),
-                 ("lots", "notes", "x" * 501), ("ai_conversations", "messages", "{not json"),
+                 ("instruments", "currency", "us"), ("lots", "paid_currency", "dollar"), ("instruments", "name", "x" * 1001),
+                 ("lots", "notes", "x" * 20001), ("ai_conversations", "messages", "{not json"),
                  ("ai_conversations", "messages", "{}"), ("prices", "close", float("inf")))
         for table, column, value in cases:
             with self.subTest(table=table, column=column):
@@ -509,14 +508,97 @@ class SecurityTests(TempInstance):
                     backup.read(json.dumps({**envelope, **change}).encode(), "right password")
 
     # L3 and L4: restore points
-    def test_undo_is_one_step_and_skips_a_broken_restore_point(self):
+    def test_undo_is_one_step(self):
         file = self.export_from_a(data=True, settings=False)
         backup.import_bytes(file, None, ["data"])
         backup.import_bytes(file, None, ["data"])
-        newest = sorted((db.DATA_DIR / "restore-points").glob("*.moneylyzer"))[-1]
-        newest.write_bytes(b"truncated")
         backup.undo()
         self.assertIsNone(backup.restore_point())
+
+
+class TrustTests(TempInstance):
+    """Second security review (2026-12-05): the app's own data always round-trips, and Undo never loses it."""
+
+    def own_quirks(self):
+        """Rows the app itself writes that the upload rules once refused."""
+        self.seed()
+        with db.connect() as conn:
+            conn.execute("UPDATE instruments SET notes = ? WHERE instrument_id = 'AAPL'", ("n" * 1500,))
+            conn.execute("INSERT INTO instruments(instrument_id, name, asset_type, currency) VALUES ('VOD.L', 'Vodafone', 'stock', 'GBP')")
+            conn.execute("INSERT INTO prices(instrument_id, date, close, currency, source) VALUES ('VOD.L', '2026-12-04', 71.2, 'GBp', 'Yahoo Finance')")
+            conn.execute("INSERT INTO ui_prefs(key, value) VALUES ('retired_key', '1')")  # an older version's row
+            conn.execute("UPDATE ai_providers SET data_level = 'full' WHERE id = 'p1'")
+
+    def test_the_apps_own_data_round_trips(self):
+        self.own_quirks()
+        parsed = backup.read(backup.export_bytes(data=True, settings=True))
+        prefs_keys = [r[0] for r in parsed.tables["ui_prefs"]["rows"]]
+        self.assertNotIn("retired_key", prefs_keys)  # dropped, as prefs.get_all drops it, not refused
+        self.assertEqual(len(parsed.tables["prices"]["rows"]), 2)
+
+    def test_undo_restores_the_apps_own_data_exactly(self):
+        self.own_quirks()
+        state = lambda: {t: sorted(map(repr, self.rows(t, "rowid"))) for t in backup.DATA_TABLES + backup.SETTINGS_TABLES}
+        before = state()
+        other = Path(self.tmp.name) / "other"
+        self.use(other)
+        with db.connect() as conn:
+            conn.execute("INSERT INTO instruments(instrument_id, name, asset_type, currency) VALUES ('X', 'X', 'etf', 'EUR')")
+        file = backup.export_bytes(data=True, settings=True)
+        self.use(Path(self.tmp.name) / "a")
+        backup.import_bytes(file, None, ["data", "settings"])
+        backup.undo()
+        self.assertEqual(state(), before)  # notes, GBp, full detail and all (row order aside)
+
+    def test_an_unreadable_only_restore_point_is_kept_and_reported(self):
+        file = self.export_from_a(data=True, settings=False)
+        backup.import_bytes(file, None, ["data"])
+        point = sorted((db.DATA_DIR / "restore-points").glob("*.moneylyzer"))[-1]
+        point.write_bytes(b"damaged")
+        with self.assertRaises(backup.BackupError):
+            backup.undo()
+        self.assertTrue(point.exists())
+
+    def test_keys_go_into_an_encrypted_file_only_when_allowed(self):
+        self.seed()
+        file = backup.export_bytes(data=False, settings=True, password="long password", include_keys=False)
+        self.assertFalse(backup.read(file, "long password").keys_included)
+
+    def test_a_big_envelope_or_payload_is_refused_before_parsing(self):
+        envelope = json.dumps({"format": "moneylyzer-backup", "encrypted": True, "version": 1,
+                               "junk": ["ab"] * 1000}).encode()
+        with self.assertRaises(backup.BackupError):
+            backup.read(envelope, "any password")
+        with mock.patch.object(backup, "MAX_VALUES", 100):
+            with self.assertRaises(backup.BackupError) as ctx:
+                backup.read(packed({"format": "moneylyzer-backup", "version": 1, "x": ["ab"] * 500}))
+            self.assertIn("too large", str(ctx.exception))
+
+    def test_odd_values_give_a_readable_error_not_a_crash(self):
+        self.seed()
+        doc = doc_of(backup.export_bytes(data=False, settings=True))
+        set_key(doc, "app_settings", "live_seconds", chr(0xB2))  # isdigit() is True, int() fails
+        with self.assertRaises(backup.BackupError):
+            backup.read(packed(doc))
+
+    def test_conversations_must_be_rows_the_app_can_open(self):
+        self.seed()
+        for column, value in (("id", "c"), ("messages", "[null, 5]"), ("updated_at", "zzzz")):
+            with self.subTest(column=column):
+                doc = doc_of(backup.export_bytes(data=True, settings=False))
+                set_cell(doc, "ai_conversations", 0, column, value)
+                with self.assertRaises(backup.BackupError):
+                    backup.read(packed(doc))
+
+    def test_a_file_without_the_built_in_model_still_leaves_one_default(self):
+        self.seed()
+        doc = doc_of(backup.export_bytes(data=False, settings=True))
+        t = doc["tables"]["ai_providers"]
+        t["rows"] = [r for r in t["rows"] if r[t["columns"].index("id")] != advisor.BUILTIN_ID]
+        t["rows"][0][t["columns"].index("is_default")] = 1
+        self.move_to_b()
+        backup.import_bytes(packed(doc), None, ["settings"])
+        self.assertEqual(sum(r["is_default"] for r in self.rows("ai_providers", "id")), 1)
 
 
 if __name__ == "__main__":

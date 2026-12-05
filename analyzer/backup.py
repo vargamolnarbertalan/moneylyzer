@@ -56,8 +56,10 @@ MAX_FILE_BYTES = 50 * 1024 * 1024  # an upload; the server refuses bigger bodies
 # Decompressed, and the number of JSON arrays/objects (one per row): parsed JSON takes far more memory than its
 # text, and the VPS has well under 1 GB, so a small hostile file must not expand into an out-of-memory kill.
 # Real backups are far below both (a few years of daily prices for dozens of holdings: ~100k rows, a few MB).
-MAX_PAYLOAD_BYTES = 32 * 1024 * 1024
+MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 MAX_CONTAINERS = 400_000
+MAX_VALUES = 4_000_000  # commas: every value but one per array/object has one; bounds the scalars too
+MAX_ENVELOPE_QUOTES = 64  # an honest encrypted envelope has about 26; parsed before the password is checked
 MIN_PASSWORD_LENGTH = 8
 
 # scrypt N=2^16 (64 MiB), r=8, p=2: one of the equivalent settings in the OWASP Password Storage Cheat Sheet
@@ -72,11 +74,15 @@ PROVIDER_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
 SECRET_NAME_RE = re.compile(r"provider:[A-Za-z0-9_-]{1,32}")
 KEY_RE = re.compile(r"\s*[\x21-\x7e]+\s*")  # server/main.py KEY_PATTERN: what the form accepts as an API key
 CURRENCY_RE = re.compile(r"[A-Z]{3}")
+# Stored currencies also include the minor units Yahoo quotes in (GBp, ZAc: analyzer/engine.py MINOR_UNITS)
+STORED_CURRENCY_RE = re.compile(r"[A-Za-z]{3}")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+STAMP_RE = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")  # advisor._stamp
+CONVERSATION_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,40}")  # server/main.py CONVERSATION_ID
 
 # One backup operation at a time: each can hold a 50 MB upload and its parsed tables in memory.
 _LOCK = threading.RLock()
-LOCK_WAIT_SECONDS = 120
+LOCK_WAIT_SECONDS = 30
 
 
 class BackupError(ValueError):
@@ -200,13 +206,14 @@ def _gzip(doc: dict) -> bytes:
     return gzip.compress(json.dumps(doc, separators=(",", ":")).encode(), mtime=0)
 
 
-def export_bytes(*, data: bool, settings: bool, password: str | None = None) -> bytes:
-    """The backup file for the ticked parts. With a password it is encrypted and also carries the AI API keys."""
+def export_bytes(*, data: bool, settings: bool, password: str | None = None, include_keys: bool = True) -> bytes:
+    """The backup file for the ticked parts. With a password it is encrypted, and with `include_keys` (the server
+    asks for the sign-in password first) it also carries the AI API keys. A plain file never does."""
     parts = _chosen(data, settings)
     if password is not None and len(password) < MIN_PASSWORD_LENGTH:
         raise BackupError(f"Use a password of at least {MIN_PASSWORD_LENGTH} characters.")
     with _exclusive():
-        doc = _payload(parts, with_secrets=password is not None)
+        doc = _payload(parts, with_secrets=password is not None and include_keys)
     gz = _gzip(doc)
     return gz if password is None else _encrypt(gz, password, doc["created_at"])
 
@@ -224,20 +231,20 @@ def is_encrypted(file: bytes) -> bool:
     return file[:1] == b"{"
 
 
-def _decompress(gz: bytes) -> bytes:
+def _decompress(gz: bytes, trusted: bool = False) -> bytes:
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(gz)) as fh:
-            raw = fh.read(MAX_PAYLOAD_BYTES + 1)
+            raw = fh.read() if trusted else fh.read(MAX_PAYLOAD_BYTES + 1)
     except (OSError, EOFError, zlib.error):
         raise _not_a_backup() from None
-    if len(raw) > MAX_PAYLOAD_BYTES:
+    if not trusted and len(raw) > MAX_PAYLOAD_BYTES:
         raise _too_large()
     return raw
 
 
-def _json(raw: bytes):
-    # brackets inside strings are counted too, which only errs towards refusing
-    if raw.count(b"[") + raw.count(b"{") > MAX_CONTAINERS:
+def _json(raw: bytes, trusted: bool = False):
+    # brackets and commas inside strings are counted too, which only errs towards refusing
+    if not trusted and (raw.count(b"[") + raw.count(b"{") > MAX_CONTAINERS or raw.count(b",") > MAX_VALUES):
         raise _too_large()
     try:
         return json.loads(raw)
@@ -253,6 +260,8 @@ def _check_version(version) -> None:
 
 
 def _decrypt(file: bytes, password: str | None) -> bytes:
+    if file.count(b'"') > MAX_ENVELOPE_QUOTES:  # before json.loads: a padded envelope can't eat the memory
+        raise _not_a_backup()
     envelope = _json(file)
     if not isinstance(envelope, dict) or envelope.get("format") != FORMAT or envelope.get("encrypted") is not True:
         raise _not_a_backup()
@@ -330,7 +339,7 @@ def _text(max_len: int, required: bool = False):
 
 def _currency(required: bool = False):
     def check(v):
-        return (v is None and not required) or (isinstance(v, str) and bool(CURRENCY_RE.fullmatch(v)))
+        return (v is None and not required) or (isinstance(v, str) and bool(STORED_CURRENCY_RE.fullmatch(v)))
     return check
 
 
@@ -344,23 +353,36 @@ def _date(v) -> bool:
     return True
 
 
-def _json_list(v) -> bool:
+def _messages(v) -> bool:
+    """A conversation's messages as the AI analyst page reads them: objects with a role and text content."""
     try:
-        return isinstance(v, str) and isinstance(json.loads(v), list)
+        messages = json.loads(v) if isinstance(v, str) else None
     except (ValueError, RecursionError):
         return False
+    return isinstance(messages, list) and all(
+        isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)
+        for m in messages)
+
+
+def _matches(pattern: re.Pattern, required: bool = True):
+    def check(v):
+        return (v is None and not required) or (isinstance(v, str) and bool(pattern.fullmatch(v)))
+    return check
 
 
 _STAMP = _text(40)
+# Caps no tighter than the app's own write paths (the holdings and transactions CSV imports have none for
+# text), so the app's own data always round-trips; they only stop absurd values.
 ROW_RULES = {
-    "instruments": {"instrument_id": _text(64, True), "name": _text(200, True), "currency": _currency(True),
-                    "market_symbol": _text(64), "notes": _text(1000), "updated_at": _STAMP},
-    "lots": {"instrument_id": _text(64, True), "buy_date": _date, "paid_currency": _currency(), "notes": _text(500),
-             "platform": _text(60)},
-    "prices": {"instrument_id": _text(64, True), "date": _date, "currency": _currency(), "source": _text(40)},
+    "instruments": {"instrument_id": _text(200, True), "name": _text(1000, True), "currency": _currency(True),
+                    "market_symbol": _text(200), "notes": _text(20000), "updated_at": _STAMP},
+    "lots": {"instrument_id": _text(200, True), "buy_date": _date, "paid_currency": _currency(), "notes": _text(20000),
+             "platform": _text(1000)},
+    "prices": {"instrument_id": _text(200, True), "date": _date, "currency": _currency(), "source": _text(40)},
     "fx_usd": {"currency": _currency(True), "date": _date, "source": _text(40)},
-    "ai_conversations": {"id": _text(64, True), "title": _text(200), "provider_id": _text(32), "model": _text(200),
-                         "created_at": _STAMP, "updated_at": _STAMP, "messages": _json_list},
+    "ai_conversations": {"id": _matches(CONVERSATION_ID_RE), "title": _text(1000), "provider_id": _text(32),
+                         "model": _text(200), "created_at": _matches(STAMP_RE), "updated_at": _matches(STAMP_RE),
+                         "messages": _messages},
     "ai_providers": {"name": _text(80, True), "created_at": _STAMP},
 }
 
@@ -391,18 +413,22 @@ def _check_app_settings(table: dict) -> None:
             raise BackupError(f"The backup has a setting this version doesn't know: {str(key)[:40]}.")
         if key == "base_currency" and not (isinstance(value, str) and CURRENCY_RE.fullmatch(value)):
             raise BackupError("The backup's reporting currency is not a currency code.")
-        if key == "live_seconds" and not (isinstance(value, str) and value.isdigit() and int(value) in _live_choices()):
+        if key == "live_seconds" and not (isinstance(value, str) and re.fullmatch(r"[0-9]{1,4}", value)
+                                          and int(value) in _live_choices()):
             raise BackupError("The backup's live update interval is not one this version offers.")
     _set_rows(table, rows)
 
 
 def _check_ui_prefs(table: dict) -> None:
+    """Display choices this version accepts; the rest is dropped, as prefs.get_all drops it, not refused."""
+    kept = []
     for r in _rows(table):
         try:
-            if prefs.validate(r.get("key"), json.loads(r.get("value") or "null")) is None:
-                raise prefs.PrefsError("empty")
+            if prefs.validate(r.get("key"), json.loads(r.get("value") or "null")) is not None:
+                kept.append(r)
         except (ValueError, TypeError, RecursionError):
-            raise BackupError(f"The backup has a display setting this version doesn't accept: {str(r.get('key'))[:40]}.") from None
+            continue
+    _set_rows(table, kept)
 
 
 def _check_ai_settings(table: dict) -> None:
@@ -485,16 +511,19 @@ def _check_secrets(stored) -> dict[str, str]:
     return {name: key.strip() for name, key in stored.items()}
 
 
-def _read(file: bytes, password: str | None) -> Backup:
-    if len(file) > MAX_FILE_BYTES:
+def _read(file: bytes, password: str | None, trusted: bool = False) -> Backup:
+    """`trusted`: a restore point this server wrote under the lock. Shape and types are still checked, but not the
+    upload rules or size limits: Undo must bring back exactly what was there, whatever it was."""
+    if not trusted and len(file) > MAX_FILE_BYTES:
         raise _too_large()
     encrypted = is_encrypted(file)
-    doc = _json(_decompress(_decrypt(file, password) if encrypted else file))
+    doc = _json(_decompress(_decrypt(file, password) if encrypted else file, trusted), trusted)
     if not isinstance(doc, dict) or doc.get("format") != FORMAT:
         raise _not_a_backup()
     _check_version(doc.get("version"))
     parts, tables = _check_tables(doc)
-    _check_rows(tables)
+    if not trusted:
+        _check_rows(tables)
     # a key is never taken from a plain file, whatever it says
     stored = _check_secrets(doc.get("secrets") or {}) if encrypted else {}
     return Backup(parts=parts, tables=tables, created_at=str(doc.get("created_at", ""))[:40],
@@ -531,9 +560,13 @@ def _save_restore_point(parts: tuple[str, ...]) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     path = folder / f"{stamp}-{'+'.join(parts)}.moneylyzer"
-    if "settings" in parts:  # an import of settings can drop keys (a moved model); undo brings them back
-        _write_private(_keys_path(path), json.dumps(secrets_store.all_items()).encode())
     _write_private(path, _gzip(_payload(parts, with_secrets=False)))
+    if "settings" in parts:  # an import of settings can drop keys (a moved model); undo brings them back
+        try:
+            _write_private(_keys_path(path), json.dumps(secrets_store.all_items()).encode())
+        except OSError:
+            _remove_point(path)
+            raise
     return path
 
 
@@ -556,10 +589,17 @@ def _point_time(path: Path) -> datetime | None:
 
 def _prune() -> None:
     oldest = datetime.now(timezone.utc) - timedelta(days=RESTORE_POINT_DAYS)
-    for i, path in enumerate(_points()):
+    points = _points()
+    for i, path in enumerate(points):
         when = _point_time(path)
         if i >= RESTORE_POINTS_KEPT or when is None or when < oldest:
             _remove_point(path)
+    folder = _restore_dir()
+    if folder.is_dir():
+        live = {_keys_path(p).name for p in _points()}
+        for stray in [*folder.glob("*.tmp"), *folder.glob("*.secrets.json")]:
+            if stray.name not in live:  # a write that failed half-way: never leave a copy of the keys behind
+                stray.unlink(missing_ok=True)
 
 
 def _point_info(path: Path) -> dict | None:
@@ -572,8 +612,10 @@ def _point_info(path: Path) -> dict | None:
 
 def restore_point() -> dict | None:
     """The newest restore point: when it was saved and which parts it holds, or None."""
-    _prune()
-    return next((info for info in map(_point_info, _points()) if info), None)
+    with _exclusive():
+        _prune()
+        points = _points()
+        return _point_info(points[0]) if points else None
 
 
 def _clear(conn, table: str) -> None:
@@ -627,18 +669,25 @@ def _bindings() -> dict[str, tuple[str, str]]:
                 for r in conn.execute("SELECT id, kind, base_url FROM ai_providers")}
 
 
-def _drop_moved_keys(before: dict, after: dict) -> None:
-    """A kept key stays only for a model that existed before and still points to the same place: a file must not
-    move a saved key to another address (the rule advisor.save_provider enforces for the form)."""
-    for name in secrets_store.all_items():
-        pid = name.removeprefix("provider:")
-        if before.get(pid) is None or before.get(pid) != after.get(pid):
-            secrets_store.delete(name)
+def _file_bindings(b: Backup) -> dict[str, tuple[str, str]]:
+    return {m["id"]: (m["kind"], (m.get("base_url") or "").strip().rstrip("/").lower())
+            for m in _rows(b.tables["ai_providers"])}
+
+
+def _moved_keys(before: dict, after: dict) -> list[str]:
+    """Kept keys whose model didn't exist before or now points elsewhere: a file must not move a saved key to
+    another address (the rule advisor.save_provider enforces for the form)."""
+    return [name for name in secrets_store.all_items()
+            if before.get(name.removeprefix("provider:")) is None
+            or before.get(name.removeprefix("provider:")) != after.get(name.removeprefix("provider:"))]
 
 
 def _after_import() -> None:
     from analyzer import advisor  # the built-in subscription provider and a default model must always exist
     advisor.init_tables()
+    with db.connect() as conn:  # a file without the built-in row: its own default wins over the re-added one
+        if conn.execute("SELECT count(*) FROM ai_providers WHERE is_default = 1").fetchone()[0] > 1:
+            conn.execute("UPDATE ai_providers SET is_default = 0 WHERE id = ?", (BUILTIN_PROVIDER,))
 
 
 def import_bytes(file: bytes, password: str | None, parts) -> dict:
@@ -651,18 +700,19 @@ def import_bytes(file: bytes, password: str | None, parts) -> dict:
         missing = [p for p in chosen if p not in b.parts]
         if missing:
             raise BackupError(f"This backup has no {' or '.join(missing)}.")
-        before = _bindings() if "settings" in chosen else {}
         point = _save_restore_point(chosen)
+        kept_keys = secrets_store.all_items()
         try:
+            if "settings" in chosen and not b.keys_included:
+                for name in _moved_keys(_bindings(), _file_bindings(b)):  # before the commit, never after
+                    secrets_store.delete(name)
             _apply(b, chosen)
         except BackupError:
+            secrets_store.replace_all(kept_keys)
             _remove_point(point)
             raise
-        if "settings" in chosen:
-            if b.keys_included:
-                secrets_store.replace_all(b.secrets)  # the file's own keys, for the file's own models
-            else:
-                _drop_moved_keys(before, _bindings())
+        if "settings" in chosen and b.keys_included:
+            secrets_store.replace_all(b.secrets)  # the file's own keys, for the file's own models
         _after_import()
         _prune()
     return {**b.summary(), "parts": list(chosen)}
@@ -672,19 +722,22 @@ def undo() -> dict:
     """Bring back the state saved before the last import. One step only: every restore point is then removed,
     so the next Undo can't silently roll back an older import and the weeks of changes since."""
     with _exclusive():
-        for path in _points():
-            info = _point_info(path)
-            try:
-                b = _read(path.read_bytes(), None)
-            except (BackupError, OSError):
-                _remove_point(path)  # a damaged point (a crash mid-write before writes were atomic): skip it
-                continue
-            _apply(b, b.parts)
-            keys = _keys_path(path)
-            if keys.exists():
-                secrets_store.replace_all(json.loads(keys.read_text(encoding="utf-8")))
-            _after_import()
-            for old in _points():
-                _remove_point(old)
-            return info or {"parts": list(b.parts), "created_at": ""}
-    raise BackupError("There is no import to undo.")
+        points = _points()
+        if not points:
+            raise BackupError("There is no import to undo.")
+        path = points[0]  # only the last import: an older point would silently roll back more than that
+        info = _point_info(path)
+        try:
+            b = _read(path.read_bytes(), None, trusted=True)
+        except (BackupError, OSError):
+            # kept as it is, never deleted: it may be the only copy of what was there before the import
+            raise BackupError(f"The state saved before the last import can't be read ({path.name}). "
+                              "It was kept in the data folder's restore-points directory.") from None
+        _apply(b, b.parts)
+        keys = _keys_path(path)
+        if keys.exists():
+            secrets_store.replace_all(json.loads(keys.read_text(encoding="utf-8")))
+        _after_import()
+        for old in _points():
+            _remove_point(old)
+        return info or {"parts": list(b.parts), "created_at": ""}
