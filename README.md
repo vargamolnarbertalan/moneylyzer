@@ -114,9 +114,20 @@ The **Data & privacy** page in the app lists every outgoing request in detail. I
 ## Your data and backups
 
 Everything lives in the `lia-data` Docker volume: the database, your app account and any AI logins
-and keys. **Settings → Your data → Download database backup** gives you a consistent copy. Unknown
-values are never shown as 0: a holding without a price or exchange rate is flagged and left out of
-the total.
+and keys. Unknown values are never shown as 0: a holding without a price or exchange rate is flagged
+and left out of the total.
+
+**Backup & restore** (in the side panel; on a phone, through Settings) exports one `.moneylyzer` file
+and imports it again, on the same server or another one:
+
+- Tick **Data** (holdings, transactions, price history, exchange rates, saved AI analyst conversations),
+  **Settings** (reporting currency, live updates, display choices, AI models and persona) or both.
+- **Encrypt with a password** to include your AI API keys: an unencrypted file never has them. The
+  password is not stored anywhere, so a file whose password is lost can't be opened.
+- Your app account (user name and password), the Claude subscription login and the cached news are
+  never in a backup: each server keeps its own.
+- Import shows what the file holds before anything changes, then replaces the parts you tick. What was
+  there before is saved first: **Undo the last import** on the same page brings it back.
 
 **Before upgrading to the version with sells, download a backup.** The database is migrated in place:
 every earlier row becomes a buy. An older version knows nothing about sells, so if you go back to it

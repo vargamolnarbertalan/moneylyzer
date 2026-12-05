@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { CodeXml, FileUp, Gauge, Scale, ShieldCheck } from "lucide-react";
+import { ArchiveRestore, CodeXml, FileUp, Gauge, Scale, ShieldCheck } from "lucide-react";
 import { endpoints, errorMessage } from "../api";
 import { useAuth } from "../auth";
 import { Alert } from "../components/Alert";
@@ -130,11 +130,12 @@ export function SettingsPage() {
         <div className="stack">
           <Card as="section" aria-labelledby="data-h">
             <CardHeader id="data-h" title="Your data" />
-            <p className="sub">The database backup is one SQLite file with your holdings, transactions, stored prices and settings.</p>
+            <p className="sub">Back up or move your holdings, transactions and settings on the Backup &amp; restore page.</p>
             <div className="btn-row" style={{ marginTop: 12 }}>
-              <a className="btn ghost" href="/api/backup">
-                Download database backup
-              </a>
+              <Link className="btn ghost" to="/backup">
+                <ArchiveRestore aria-hidden="true" />
+                Backup &amp; restore
+              </Link>
               <button
                 type="button"
                 className="btn ghost"
@@ -200,6 +201,10 @@ export function SettingsPage() {
             <Link className="btn ghost small" to="/import">
               <FileUp aria-hidden="true" />
               Import CSV
+            </Link>
+            <Link className="btn ghost small" to="/backup">
+              <ArchiveRestore aria-hidden="true" />
+              Backup &amp; restore
             </Link>
             <Link className="btn ghost small" to="/risk">
               <Gauge aria-hidden="true" />

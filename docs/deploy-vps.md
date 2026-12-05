@@ -129,6 +129,7 @@ The `lia-data` volume holds everything that matters: the database, your app acco
 `secrets.json` with your AI API keys, and the Claude login. Treat a copy of it like a bank
 statement.
 
-- **Settings → Your data → Download database backup** gives you a copy of the database. It does not
-  include API keys or the Claude login.
+- **Backup & restore** exports your data and settings as one file. Only an encrypted export includes
+  the AI API keys; the Claude login and your app account are never in it. Importing the file on
+  another server moves everything over, and the page can undo the last import.
 - Keep the VPS updated with automatic security updates, and allow SSH with keys only.

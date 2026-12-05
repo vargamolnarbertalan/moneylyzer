@@ -55,6 +55,18 @@ def delete(name: str) -> None:
             _save(data)
 
 
+def all_items() -> dict[str, str]:
+    """Every stored key by name (for an encrypted backup only)."""
+    with _lock:
+        return dict(_load())
+
+
+def replace_all(data: dict[str, str]) -> None:
+    """Swap the whole store at once (a restore from an encrypted backup or a restore point)."""
+    with _lock:
+        _save(dict(data))
+
+
 def hint(name: str) -> str | None:
     value = get(name)
     return f"…{value[-4:]}" if value and len(value) >= 8 else ("set" if value else None)
