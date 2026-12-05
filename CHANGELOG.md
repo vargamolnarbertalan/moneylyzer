@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5.0
+- P/L in the holding's own currency: a foreign holding now also shows its P/L the way a broker app does (TKO: +44,12% in USD at Revolut), next to the main figure in your reporting currency (+24,43% in HUF). The holding page adds "In USD +44,12% · currency effect −19,69 pt", and the Overview holdings table a small "USD +44,12%" line under each foreign holding's P/L. The gap is how the exchange rate moved since you bought; both figures are right. The AI analyst can explain it too.
+
 ## 1.4.0
 - **Backup & restore**: a new page (in the side panel; on a phone, through Settings) replaces the raw database download. **Export** writes one `.moneylyzer` file with your **data** (holdings, transactions, price history, exchange rates, saved AI analyst conversations), your **settings** (reporting currency, live updates, display choices, AI models and persona), or both. **Import** loads such a file on the same server or another one: it shows what the file holds, replaces the parts you tick, and keeps what was there so **Undo the last import** can bring it back (one step).
 - **Encrypt with a password** (AES-256-GCM, scrypt): the only way your AI API keys go along, and only after you enter your sign-in password again. The password is stored nowhere, so a file whose password is lost can't be opened. Your app account, the Claude subscription login and cached news are never in a backup.
