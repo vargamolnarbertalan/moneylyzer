@@ -8,6 +8,7 @@ import { Tween } from "../components/Tween";
 import { AiMark } from "../components/AiMark";
 import { Card, CardHeader } from "../components/Card";
 import { Explain } from "../components/Explain";
+import { currencySplit, points } from "../pnl";
 import { HoldingChip } from "../components/HoldingChip";
 import { ArrowLeft } from "lucide-react";
 import { MetricsCard, ScenariosCard } from "../components/Metrics";
@@ -155,6 +156,7 @@ function BackLink() {
 }
 
 function Stats({ row, currency, base }: { row: Row | null; currency: string; base: string }) {
+  const split = row ? currencySplit(row, base) : null;
   const lots = row?.lots ?? 0;
   const sells = row?.sells ?? 0;
   const buys = lots - sells;
@@ -183,6 +185,12 @@ function Stats({ row, currency, base }: { row: Row | null; currency: string; bas
             </>
           )}
         </div>
+        {split && !row?.closed && (
+          <div className="sub">
+            <span className="keep">In {split.currency}</span> <Explain term="currencyEffect" /> <Pill fraction={split.local} />
+            {split.effect !== null && <span className="keep"> currency effect {points(split.effect)}</span>}
+          </div>
+        )}
         {row?.mwr && (
           <div className="sub">
             <span className="keep">Return</span> <Explain term="xirr" /> <Pill fraction={row.mwr.rate} /> <span className="keep" aria-hidden="true">{noBreakHyphens(mwrBasis(row.mwr))}</span><span className="sr-only">{mwrBasis(row.mwr)}</span>
