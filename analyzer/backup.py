@@ -390,8 +390,9 @@ def import_bytes(file: bytes, password: str | None, parts, *, keep_restore_point
         if point:
             _remove_point(point)
         raise
-    if "settings" in chosen and b.encrypted:
-        secrets_store.replace_all(b.secrets)  # an encrypted file says exactly which keys there are
+    if "settings" in chosen and b.keys_included:
+        # keys come only from an encrypted file that has some; otherwise the ones saved here stay
+        secrets_store.replace_all(b.secrets)
     _after_import()
     if point:
         _prune()

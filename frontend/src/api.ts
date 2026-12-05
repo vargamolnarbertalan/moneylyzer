@@ -1,4 +1,5 @@
 // Fetch wrapper + the API contract types (FastAPI backend on the same origin).
+import type { Part } from "./backup";
 
 export type Nullable<T> = T | null;
 
@@ -550,6 +551,23 @@ export interface Research {
   feeds: { name: string; url: string }[];
 }
 
+/** What a backup file holds (analyzer/backup.py Backup.summary). */
+export interface BackupSummary {
+  parts: Part[];
+  created_at: string;
+  app_version: string;
+  encrypted: boolean;
+  keys_included: boolean;
+  /** Rows per table: instruments, lots, prices, ... */
+  counts: Record<string, number>;
+}
+
+/** The state saved before the last import, which Undo brings back. */
+export interface RestorePoint {
+  created_at: string;
+  parts: Part[];
+}
+
 export class ApiError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -628,6 +646,32 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
   return payload as T;
 }
 
+/** A POST that answers with a file (the backup export): the body and the server's file name. */
+async function postForFile(path: string, body: unknown): Promise<{ blob: Blob; disposition: string | null }> {
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "lia" },
+      body: JSON.stringify(body),
+      credentials: "same-origin",
+    });
+  } catch {
+    throw new ApiError(0, "Cannot reach the server; check that it is running");
+  }
+  if (!res.ok) {
+    if (res.status === 401) unauthorizedHandler?.();
+    let payload: unknown = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+    throw new ApiError(res.status, detailMessage(res.status, payload));
+  }
+  return { blob: await res.blob(), disposition: res.headers.get("content-disposition") };
+}
+
 export const api = {
   get: <T>(path: string, opts?: RequestOptions) => request<T>("GET", path, opts),
   post: <T>(path: string, body?: unknown, opts?: RequestOptions) => request<T>("POST", path, { ...opts, body }),
@@ -655,6 +699,24 @@ export const endpoints = {
   disclaimer: () => api.get<{ accepted_version: string | null; accepted_at: string | null }>("/api/disclaimer"),
   acceptDisclaimer: (version: string) =>
     api.post<{ accepted_version: string | null; accepted_at: string | null }>("/api/disclaimer/accept", { version }),
+  /** Backup & restore (pages/Backup.tsx): a password encrypts the file and adds the AI API keys. */
+  backupExport: (data: boolean, settings: boolean, password: string | null) =>
+    postForFile("/api/backup/export", { data, settings, password }),
+  backupPreview: (file: File, password: string | null) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (password) form.append("password", password);
+    return request<BackupSummary | { needs_password: true }>("POST", "/api/backup/preview", { form });
+  },
+  backupImport: (file: File, password: string | null, parts: readonly Part[]) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (password) form.append("password", password);
+    form.append("parts", parts.join(","));
+    return request<BackupSummary>("POST", "/api/backup/import", { form });
+  },
+  restorePoint: () => api.get<{ point: RestorePoint | null }>("/api/backup/restore-point"),
+  undoImport: () => api.post<RestorePoint>("/api/backup/undo"),
   changePassword: (oldPassword: string, newPassword: string) =>
     api.post<{ ok: boolean }>("/api/auth/password", { old: oldPassword, new: newPassword }),
 

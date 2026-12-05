@@ -243,6 +243,15 @@ class ImportTests(TempInstance):
         self.assertEqual(secrets_store.get("provider:p1"), "sk-b-own-key-000000")
         self.assertEqual(self.rows("ai_providers", "id")[-1]["id"], "p1")
 
+    def test_settings_from_an_encrypted_file_without_keys_keep_the_stored_keys(self):
+        self.seed()
+        secrets_store.replace_all({})
+        file = backup.export_bytes(data=False, settings=True, password="no keys here")
+        self.move_to_b()
+        secrets_store.put("provider:p1", "sk-b-own-key-000000")
+        backup.import_bytes(file, "no keys here", ["settings"])
+        self.assertEqual(secrets_store.get("provider:p1"), "sk-b-own-key-000000")
+
     def test_the_disclaimer_acceptance_stays_with_the_instance(self):
         file = self.export_from_a(data=False, settings=True)
         self.move_to_b()

@@ -60,12 +60,13 @@ const AdvisorPage = page(() => import("./pages/Advisor").then((m) => m.AdvisorPa
 const HoldingPage = page(() => import("./pages/Holding").then((m) => m.HoldingPage));
 const HoldingsPage = page(() => import("./pages/Holdings").then((m) => m.HoldingsPage));
 const ImportPage = page(() => import("./pages/Import").then((m) => m.ImportPage));
+const BackupPage = page(() => import("./pages/Backup").then((m) => m.BackupPage));
 const MarketsPage = page(() => import("./pages/Markets").then((m) => m.MarketsPage));
 const PrivacyPage = page(() => import("./pages/Privacy").then((m) => m.PrivacyPage));
 const RiskPage = page(() => import("./pages/Risk").then((m) => m.RiskPage));
 const SettingsPage = page(() => import("./pages/Settings").then((m) => m.SettingsPage));
 /** In the order they are preloaded: the likeliest next click from the Overview first. */
-const LAZY_PAGES = [HoldingPage, HoldingsPage, AdvisorPage, MarketsPage, RiskPage, SettingsPage, PrivacyPage, ImportPage];
+const LAZY_PAGES = [HoldingPage, HoldingsPage, AdvisorPage, MarketsPage, RiskPage, SettingsPage, PrivacyPage, ImportPage, BackupPage];
 
 /** A page whose code could not be loaded (offline, or the server was updated and the old
  *  files are gone) gets a reload button instead of taking the whole app down. Keyed by path
@@ -125,6 +126,7 @@ function route(path: string): Routed {
   if (path === "/risk") return { title: "Risk", element: <RiskPage /> };
   if (path === "/privacy") return { title: "Data & privacy", element: <PrivacyPage /> };
   if (path === "/import") return { title: "Import", element: <ImportPage /> };
+  if (path === "/backup") return { title: "Backup & restore", element: <BackupPage /> };
   if (path === "/settings") return { title: "Settings", element: <SettingsPage /> };
   const holding = matchPath("/holding/:id", path);
   if (holding) return { title: "Holding", element: <HoldingPage key={holding.id} id={holding.id as string} /> };
