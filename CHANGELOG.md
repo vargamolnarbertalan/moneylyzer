@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0
+- **Backup & restore**: a new page (in the side panel; on a phone, through Settings) replaces the raw database download. **Export** writes one `.moneylyzer` file with your **data** (holdings, transactions, price history, exchange rates, saved AI analyst conversations), your **settings** (reporting currency, live updates, display choices, AI models and persona), or both. **Import** loads such a file on the same server or another one: it shows what the file holds, replaces the parts you tick, and keeps what was there so **Undo the last import** can bring it back (one step).
+- **Encrypt with a password** (AES-256-GCM, scrypt): the only way your AI API keys go along, and only after you enter your sign-in password again. The password is stored nowhere, so a file whose password is lost can't be opened. Your app account, the Claude subscription login and cached news are never in a backup.
+- A backup file is treated as untrusted: every row passes the same rules as the app's own forms and CSV imports, a saved API key is never moved to another address, imported AI models come in at relative detail, and a damaged or oversized file is refused before anything changes.
+- The AI analyst persona drops invisible characters wherever it is saved or used.
+- Phones: a phrase in a narrow card wraps inside the card instead of running past its edge, and big amounts shrink to fit their card instead of breaking between digits (backlog M-14).
+
 ## 1.3.0
 - Cloudflare Access: with `LIA_CF_ACCESS_TEAM_DOMAIN` and `LIA_CF_ACCESS_AUD` set, the server refuses every request (API, live stream and UI) that doesn't carry a valid Access token for that application, so reaching the server by its IP address or an open port skips nothing. The sign-in cookie is then Secure, HTTPS is enforced (HSTS), and failed sign-ins are counted per visitor rather than per tunnel. Setting one of the two without the other refuses to start. Step by step: docs/deploy-vps.md.
 - The one-time setup code is 16 characters (64 bits) instead of 8. Behind Cloudflare Access, wrong codes are limited to 5 per visitor every 5 minutes, like wrong passwords.
