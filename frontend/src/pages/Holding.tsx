@@ -10,6 +10,7 @@ import { Card, CardHeader } from "../components/Card";
 import { Explain } from "../components/Explain";
 import { currencySplit, points } from "../pnl";
 import { symbolNote, unitsText } from "../symbols";
+import { RemoveHolding } from "../components/RemoveHolding";
 import { HoldingChip } from "../components/HoldingChip";
 import { ArrowLeft } from "lucide-react";
 import { MetricsCard, ScenariosCard } from "../components/Metrics";
@@ -147,6 +148,9 @@ export function HoldingPage({ id }: { id: string }) {
         </Card>
       </div>
       {inst.notes && <p className="note" style={{ marginTop: 12 }}>Note: {inst.notes}</p>}
+      <div style={{ marginTop: "var(--gap)" }}>
+        <RemoveHolding id={inst.instrument_id} name={inst.name} transactions={d.lots.length} prices={d.prices.length} />
+      </div>
     </>
   );
 }
