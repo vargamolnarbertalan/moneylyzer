@@ -145,7 +145,7 @@ class ClaudeCodeStreamTests(TempDb):
         err = ev({"type": "result", "subtype": "error", "is_error": True, "result": "Not logged in"})
         with self.assertRaisesRegex(llm.LLMError, "Not logged in"):
             self.run_cli(FakeProc([err], returncode=1))
-        with self.assertRaisesRegex(llm.LLMError, "exited with code 2: boom"):
+        with self.assertRaisesRegex(llm.LLMError, r"stopped without an answer \(exit code 2\).*boom"):
             self.run_cli(FakeProc([], returncode=2, stderr="boom"))
 
     def test_a_hung_cli_is_killed_at_the_limit(self):
@@ -233,7 +233,16 @@ class _Chat(BaseHTTPRequestHandler):
 
     def do_POST(self):
         type(self).seen = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.mode == "json":
+        type(self).requests = getattr(type(self), "requests", 0) + 1
+        if self.mode == "nostream" and self.seen.get("stream"):  # OpenAI: "organization must be verified to stream"
+            body = json.dumps({"error": {"message": "Your organization must be verified to stream this model."}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.mode in ("json", "nostream"):
             body = json.dumps({"model": "m-json", "choices": [{"message": {"content": "whole answer"}}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -242,7 +251,7 @@ class _Chat(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Type", "text/plain" if self.mode == "sse-text" else "text/event-stream")
         self.end_headers()
         chunks = [{"model": "m-sse", "choices": [{"delta": {"role": "assistant"}}]},
                   {"choices": [{"delta": {"reasoning_content": "SECRET-THOUGHT"}}]},
@@ -250,11 +259,14 @@ class _Chat(BaseHTTPRequestHandler):
                   {"choices": [{"delta": {"content": "hedge."}}]}]
         if self.mode == "error":
             chunks.append({"error": {"message": "overloaded"}})
+        if self.mode == "finish":  # a finish_reason but no [DONE]: complete all the same
+            chunks.append({"choices": [{"delta": {}, "finish_reason": "stop"}]})
         try:
             for c in chunks:
                 self.wfile.write(b": comment\n" + f"data: {json.dumps(c)}\n\n".encode())
                 self.wfile.flush()
-            self.wfile.write(b"data: [DONE]\n\n")
+            if self.mode not in ("cut", "finish"):  # "cut": the connection closes half-way, cleanly
+                self.wfile.write(b"data: [DONE]\n\n")
         except ConnectionError:
             pass  # the client stopped reading (the size cap)
 
@@ -298,6 +310,76 @@ class OpenAIStreamTests(TempDb):
         _Chat.mode = "sse"
         with mock.patch("analyzer.llm.MAX_ANSWER_BYTES", 120), self.assertRaisesRegex(llm.LLMError, "larger than"):
             self.ask()
+
+
+    def test_a_stream_cut_off_before_its_end_is_not_an_answer(self):
+        _Chat.mode = "cut"
+        with self.assertRaisesRegex(llm.LLMError, "cut off"):
+            self.ask()
+        _Chat.mode = "finish"
+        self.assertEqual(self.ask()["text"], "Bonds hedge.")
+
+    def test_an_event_stream_under_another_content_type_is_still_read(self):
+        _Chat.mode = "sse-text"
+        self.assertEqual(self.ask()["text"], "Bonds hedge.")
+
+    def test_a_provider_that_refuses_streaming_is_asked_again_without(self):
+        _Chat.mode, _Chat.requests = "nostream", 0
+        out = self.ask()
+        self.assertEqual((out["text"], _Chat.requests), ("whole answer", 2))
+        self.assertFalse(_Chat.seen["stream"])
+
+
+class ReviewFindingTests(TempDb):
+    """Security review of M-18 (2026-12-06): the cases it found."""
+
+    def run_cli(self, proc):
+        with mock.patch("analyzer.llm.subprocess.Popen", return_value=proc):
+            return llm.complete(CLAUDE, "SYS", [{"role": "user", "content": "q"}], on_event=self.events.append)
+
+    def test_a_killed_cli_never_echoes_its_raw_stream(self):
+        lines = CLI_LINES[:9]  # thinking text, a fetched URL with its query string, a tool result; no result line
+        for code, err in ((-9, ""), (0, ""), (1, "x" * 2000)):
+            with self.subTest(code=code), self.assertRaises(llm.LLMError) as caught:
+                self.run_cli(FakeProc(lines, returncode=code, stderr=err))
+            message = str(caught.exception)
+            for secret in ("SECRET-THOUGHT", "token=x", "Web search results", "stream_event"):
+                self.assertNotIn(secret, message)
+            self.assertLessEqual(len(message), 400)
+
+    def test_lines_from_a_sub_agent_are_not_forwarded(self):
+        nested = json.dumps({"type": "stream_event", "parent_tool_use_id": "toolu_1",
+                             "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "inner"}}}) + "\n"
+        self.run_cli(FakeProc([nested, CLI_LINES[-1]]))
+        self.assertEqual(self.events, [])
+
+    def test_a_host_is_shown_as_the_fetcher_would_read_it(self):
+        self.assertIsNone(llm._host_detail("https://evil.example\\@www.justetf.com/"))
+        self.assertEqual(llm._host_detail("https://xn--80ak6aa92e.com/a"), "xn--80ak6aa92e.com")
+        self.assertEqual(llm._host_detail("https://аpple.com/"), "xn--pple-43d.com")  # a Cyrillic "а"
+
+    def api(self):
+        p = llm.Provider(id="api", name="API", kind="anthropic", model="claude-opus-5-5")
+        secrets_store.put(p.secret_name, "sk-ant-test")
+        return p
+
+    def test_a_claude_api_stream_that_breaks_is_a_model_error(self):
+        class Broken(FakeStream):
+            def __iter__(self):
+                yield SimpleNamespace(type="text", text="half")
+                raise ConnectionResetError("peer reset")
+
+        client = mock.Mock()
+        client.beta.messages.stream.return_value = Broken([], None)
+        with mock.patch("anthropic.Anthropic", return_value=client), self.assertRaisesRegex(llm.LLMError, "broke off"):
+            llm.complete(self.api(), "SYS", [{"role": "user", "content": "q"}], on_event=self.events.append)
+
+    def test_a_claude_api_message_without_an_end_is_cut_off(self):
+        unfinished = SimpleNamespace(stop_reason=None, model="m", content=[SimpleNamespace(type="text", text="half", citations=[])])
+        client = mock.Mock()
+        client.beta.messages.stream.return_value = FakeStream([], unfinished)
+        with mock.patch("anthropic.Anthropic", return_value=client), self.assertRaisesRegex(llm.LLMError, "cut off"):
+            llm.complete(self.api(), "SYS", [{"role": "user", "content": "q"}], on_event=self.events.append)
 
 
 class AdvisorPassThroughTests(TempDb):

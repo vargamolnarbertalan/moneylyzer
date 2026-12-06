@@ -11,6 +11,8 @@ import logging
 import math
 import os
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from pathlib import Path
@@ -1135,12 +1137,42 @@ def _ask_failure(exc: Exception) -> tuple[int, str] | None:
     return None
 
 
+# Each answer holds a thread for up to llm.ANSWER_TIMEOUT_SECONDS, and keeps it after its browser went away:
+# answers get their own small pool, so they can never use up the default one every request's checks run on.
+MAX_RUNNING_ANSWERS = 3
+_answer_pool = ThreadPoolExecutor(max_workers=MAX_RUNNING_ANSWERS + 1, thread_name_prefix="ai-answer")
+_running_lock = threading.Lock()
+_running_answers = 0
+
+
+def _start_answer(fn) -> asyncio.Future:
+    """Run `fn` in the answer pool, or refuse with 429 when MAX_RUNNING_ANSWERS are already running."""
+    global _running_answers
+    with _running_lock:
+        if _running_answers >= MAX_RUNNING_ANSWERS:
+            raise HTTPException(429, "The AI analyst is already working on several answers. "
+                                     "Wait for one to finish, then ask again.")
+        _running_answers += 1
+
+    def run():
+        global _running_answers
+        try:
+            return fn()
+        finally:
+            with _running_lock:
+                _running_answers -= 1
+
+    return asyncio.get_running_loop().run_in_executor(_answer_pool, run)
+
+
 @app.post("/api/advisor/ask")
 async def advisor_ask(body: AskBody, user: str = Depends(auth.require_user)):
     """The whole answer in one response. Kept for tabs opened before 1.10.0: the page now streams (below)."""
     snapshot, files = await _ask_inputs(body)
     try:
-        result = await asyncio.to_thread(_ask, body, snapshot, files)
+        result = await _start_answer(lambda: _ask(body, snapshot, files))
+    except HTTPException:
+        raise
     except Exception as exc:
         failure = _ask_failure(exc)
         if failure is None:
@@ -1150,7 +1182,8 @@ async def advisor_ask(body: AskBody, user: str = Depends(auth.require_user)):
 
 
 STREAM_KEEPALIVE_SECONDS = 15  # well inside the proxy's 120 s read timeout
-_answering: set[asyncio.Task] = set()  # running answers, kept alive even when their stream is gone
+STREAM_LIMIT_SECONDS = llm.ANSWER_TIMEOUT_SECONDS + 60  # past the model's own limit: something hangs
+_answering: set[asyncio.Future] = set()  # running answers, kept alive even when their stream is gone
 
 
 @app.post("/api/advisor/ask/stream")
@@ -1179,16 +1212,25 @@ async def advisor_ask_stream(body: AskBody, user: str = Depends(auth.require_use
                 failure = (500, "Server error. The details are in the server log.")
             put({"type": "error", "status": failure[0], "detail": failure[1]})
 
-    task = asyncio.ensure_future(asyncio.to_thread(work))
+    task = _start_answer(work)  # 429 here, before the stream starts, when too many are running
     _answering.add(task)
     task.add_done_callback(_answering.discard)
 
+    def frame(kind: str, data: dict) -> str:
+        # ASCII escapes: half of a surrogate pair (a provider may split an emoji) can't be encoded as UTF-8
+        return f"event: {kind}\ndata: {json.dumps(data, allow_nan=False)}\n\n"
+
     async def events():
+        started = loop.time()
         yield ": answering\n\n"  # the headers and first bytes go out at once
         while True:
             try:
                 batch = [await asyncio.wait_for(queue.get(), timeout=STREAM_KEEPALIVE_SECONDS)]
             except asyncio.TimeoutError:
+                if loop.time() - started > STREAM_LIMIT_SECONDS:
+                    yield frame("error", {"status": 504, "detail": "The analyst is taking far longer than expected. "
+                                                                  "If it still finishes, the answer is saved under Recent."})
+                    return
                 yield ": keep-alive\n\n"
                 continue
             while not queue.empty():
@@ -1201,7 +1243,7 @@ async def advisor_ask_stream(body: AskBody, user: str = Depends(auth.require_use
                 else:
                     out.append((kind, event.get("answer", event)))
             for kind, data in out:
-                yield f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False, allow_nan=False)}\n\n"
+                yield frame(kind, data)
                 if kind in ("done", "error"):
                     return
 

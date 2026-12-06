@@ -889,6 +889,39 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/advisor/ask/stream", content=ask, headers=raw).status_code, 422)
         big_ask = '{"question": "hi", "history": "' + "x" * (14 * 1024 * 1024) + '"}'
         self.assertEqual(self.client.post("/api/advisor/ask/stream", content=big_ask, headers=raw).status_code, 413)
+    def test_a_stream_that_outlives_the_answer_limit_ends_with_an_error(self):
+        self.setup_account()
+
+        def stuck(provider, system, messages, attachments=None, on_event=None):
+            time.sleep(0.5)
+            return {"text": "too late", "model": "m", "sources": []}
+
+        with mock.patch("analyzer.advisor.complete", stuck), mock.patch("server.main.STREAM_LIMIT_SECONDS", 0.1), \
+                mock.patch("server.main.STREAM_KEEPALIVE_SECONDS", 0.05):
+            r = self.client.post("/api/advisor/ask/stream", headers=H, json={"question": "q"})
+        name, data = self.sse(r.text)[-1]
+        self.assertEqual((name, data["status"]), ("error", 504))
+        self.assertIn("Recent", data["detail"])
+
+    def test_too_many_answers_at_once_are_refused(self):
+        self.setup_account()
+        with mock.patch("server.main.MAX_RUNNING_ANSWERS", 0), mock.patch("analyzer.advisor.complete") as sent:
+            r = self.client.post("/api/advisor/ask/stream", headers=H, json={"question": "q"})
+            plain = self.client.post("/api/advisor/ask", headers=H, json={"question": "q"})
+        self.assertEqual((r.status_code, plain.status_code), (429, 429))
+        sent.assert_not_called()
+
+    def test_half_an_emoji_does_not_break_the_stream(self):
+        self.setup_account()
+        lone = chr(0xD83D)  # one half of a surrogate pair, as a provider may split an emoji across chunks
+
+        def split(provider, system, messages, attachments=None, on_event=None):
+            on_event({"type": "text", "delta": "Up " + lone})
+            return {"text": "Up " + lone + " done", "model": "m", "sources": []}
+
+        with mock.patch("analyzer.advisor.complete", split):
+            r = self.client.post("/api/advisor/ask/stream", headers=H, json={"question": "q"})
+        self.assertEqual(self.sse(r.text)[-1][0], "done")
 
 if __name__ == "__main__":
     unittest.main()
