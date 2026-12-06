@@ -2052,11 +2052,12 @@ input:-webkit-autofill {
   display: grid;
   gap: 4px;
 }
-/* GitHub-like quote: a bar at the start, quieter text; it can hold any block, nested quotes too */
+/* GitHub-like quote: a neutral grey bar at the start (as GitHub draws it, no accent colour), quieter text;
+   it can hold any block, nested quotes too */
 .md blockquote {
   margin: 0;
   padding: 4px 0 4px 14px;
-  border-left: 3px solid color-mix(in srgb, var(--accent) 55%, var(--border));
+  border-left: 3px solid color-mix(in srgb, var(--muted) 40%, transparent);
   color: var(--muted);
   display: grid;
   gap: 8px;
