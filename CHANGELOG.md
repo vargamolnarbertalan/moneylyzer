@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8.0
+- AI analyst: the "Shares full detail" pill opens a short explanation with a link to Data & privacy, instead of an amber box that was always on screen. Your actions sit in their own row; the ready-made questions are behind one **Conversation starters** button that opens all twelve.
+- Gold: more space between the price note and the cards below it.
+- iPhone: the status bar and Safari's toolbar area take the tab bar's colour, so the top and bottom of the screen no longer show a darker band.
+
 ## 1.7.0
 - Remove a holding from its own page: a **Remove holding** card at the bottom deletes it with all its transactions and stored prices, after a confirmation that says exactly what goes and offers a backup first. The trash icon in the Holdings list still works too.
 
