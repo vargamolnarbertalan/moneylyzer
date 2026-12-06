@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Moneylyzer · visual upgrades mock (2026-12-06)</title>
+<!-- A decision mock: open with file://. It carries its own copy of the tokens and imports nothing from src/. -->
+<style>
+/* Tokens copied from frontend/src/styles.css (:root dark theme, lines 11-36, glass 3968-3971), 1.7.0 */
+:root {
+  --font: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --bg: #0b0d17;
+  --bg2: radial-gradient(1200px 500px at 10% -10%, rgba(124, 92, 255, 0.35), transparent 60%),
+         radial-gradient(900px 500px at 100% 0%, rgba(34, 211, 238, 0.18), transparent 60%);
+  --surface: rgba(255, 255, 255, 0.055);
+  --surface-solid: #151829;
+  --border: rgba(255, 255, 255, 0.09);
+  --text: #eef0ff;
+  --muted: #a3a9cc;
+  --up: #34d399;
+  --down: #fb7185;
+  --accent: #8b6cff;
+  --accent2: #22d3ee;
+  --accent3: #f472b6;
+  --warn: #f59e0b;
+  --grad: linear-gradient(110deg, #8b6cff, #22d3ee 55%, #f472b6);
+  --chip: rgba(255, 255, 255, 0.08);
+  --glass: rgba(21, 24, 41, 0.62);
+  --glass-border: rgba(255, 255, 255, 0.14);
+  --glass-shadow: 0 18px 48px -12px rgba(0, 0, 0, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --gap: 16px;
+  --r: 20px;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { background: var(--bg); }
+body { margin: 0; font: 14px/1.45 var(--font); color: var(--text); background: var(--bg) var(--bg2) fixed; }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 24px 16px 80px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 17px; margin: 0 0 6px; }
+h3 { font-size: 14px; margin: 0 0 8px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }
+p { margin: 0 0 10px; }
+.muted { color: var(--muted); }
+.req { display: inline-block; font: 600 11px var(--font); color: var(--ink, #0b0d17); background: var(--accent2); border-radius: 6px; padding: 1px 6px; margin-right: 6px; vertical-align: 1px; }
+section.block { margin-top: 28px; padding: 20px; border: 1px solid var(--border); border-radius: var(--r); background: rgba(255,255,255,.02); }
+.opts { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 16px; }
+.opts button { font: inherit; font-size: 12.5px; color: var(--text); background: var(--chip); border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; cursor: pointer; }
+.opts button[aria-pressed="true"] { background: var(--accent); border-color: transparent; color: #fff; }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.note { font-size: 12.5px; color: var(--muted); border-left: 2px solid var(--accent); padding-left: 10px; margin-top: 10px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; }
+.tablewrap { overflow-x: auto; }
+
+/* ---- app replicas (app classes, values from styles.css) ---- */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: 20px; backdrop-filter: blur(14px); }
+.btn { display: inline-flex; align-items: center; gap: 6px; font: 600 12.5px var(--font); color: var(--text); background: var(--chip); border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; min-height: 34px; cursor: pointer; white-space: nowrap; }
+.btn svg, .share-pill svg, .chip svg { width: 15px; height: 15px; flex: none; }
+.share-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 12px 4px 10px; border-radius: 999px; background: var(--chip); color: var(--text); font: 600 12.5px var(--font); border: 0; cursor: pointer; }
+.share-pill.warn { background: color-mix(in srgb, var(--warn) 22%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 60%, transparent); }
+.share-pill.warn svg { color: var(--warn); }
+.chat-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { font: 12.5px var(--font); color: var(--text); background: var(--chip); border: 1px solid var(--border); border-radius: 999px; padding: 6px 12px; min-height: 34px; cursor: pointer; }
+.chip-more { border-style: dashed; }
+.alert-warn { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; background: color-mix(in srgb, var(--warn) 14%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 40%, transparent); font-size: 13px; }
+.alert-warn svg { color: var(--warn); flex: none; width: 18px; height: 18px; margin-top: 1px; }
+.glass { background: var(--glass); backdrop-filter: blur(20px) saturate(1.6); border: 1px solid var(--glass-border); box-shadow: var(--glass-shadow); }
+.pop { position: absolute; z-index: 5; border-radius: 14px; padding: 12px 14px 14px; font-size: 13px; line-height: 1.5; width: 340px; max-width: calc(100vw - 48px); }
+.pop-title { font-weight: 650; font-size: 14px; margin: 2px 0 6px; display: flex; gap: 8px; align-items: center; }
+.anchor { position: relative; }
+
+/* proposed: two rows with different jobs */
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.toolbar .spacer { flex: 1; }
+.starters-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding-top: 12px; }
+.starter-btn { display: inline-flex; align-items: center; gap: 8px; font: 600 13px var(--font); color: var(--text); padding: 8px 14px; min-height: 38px; border-radius: 12px; cursor: pointer;
+  background: linear-gradient(var(--surface-solid), var(--surface-solid)) padding-box, var(--grad) border-box; border: 1px solid transparent; }
+.starter-btn svg { width: 16px; height: 16px; color: var(--accent2); }
+.suggest { font: 12.5px var(--font); color: var(--text); text-align: left; cursor: pointer; padding: 8px 12px; min-height: 38px; border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent); display: inline-flex; align-items: center; gap: 6px; }
+.suggest svg { width: 14px; height: 14px; color: var(--accent2); }
+.starter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; margin-top: 8px; }
+.starter-grid button { font: 12.5px var(--font); color: var(--text); text-align: left; padding: 8px 10px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 10%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent); cursor: pointer; min-height: 38px; }
+.pop.wide { width: 520px; }
+.frame { border: 1px dashed var(--border); border-radius: 14px; padding: 14px; }
+#aiframe { min-height: 420px; } /* room for the open popovers */
+/* the app's Radix Popover keeps itself on screen; the mock clamps instead */
+.phone .pop, .phone .pop.wide { max-width: calc(100vw - 100px); }
+.frame.phone { max-width: 390px; }
+
+/* item 4: holding header */
+.hold-meta { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); }
+.hold-chip { width: 36px; height: 36px; border-radius: 10px; background: #22d3ee; color: #0b0d17; display: grid; place-items: center; font: 700 11px var(--font); }
+.sub { font-size: 12.5px; color: var(--muted); }
+.stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.stat .k { font-size: 12.5px; color: var(--muted); }
+.stat .mid { font: 650 22px var(--font); }
+.ruler { font-size: 11px; color: var(--accent2); }
+.symnote-before { margin: 0 0 0; }
+.symnote-after { margin: 8px 0 var(--gap); }
+
+/* item 5: phone */
+.phone-shell { width: 300px; height: 560px; border-radius: 36px; border: 6px solid #2a2d3e; overflow: hidden; position: relative; background: var(--bg); }
+.status { height: 34px; display: flex; justify-content: space-between; align-items: center; padding: 0 18px; font: 600 12px var(--font); }
+.page { position: absolute; inset: 34px 0 64px; background: var(--bg) var(--bg2); padding: 10px; overflow: hidden; }
+.page .card { padding: 10px; margin-bottom: 8px; border-radius: 14px; font-size: 11px; }
+.tabs { position: absolute; left: 0; right: 0; bottom: 64px; height: 46px; display: grid; grid-template-columns: repeat(5, 1fr); font-size: 9px; color: var(--muted); place-items: center;
+  background: color-mix(in srgb, var(--surface-solid) 82%, transparent); border-top: 1px solid var(--glass-border); }
+.safari { position: absolute; left: 0; right: 0; bottom: 0; height: 64px; display: grid; place-items: center; }
+.urlpill { font: 600 11px var(--font); padding: 6px 14px; border-radius: 999px; background: rgba(255,255,255,.12); }
+.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -2px; border: 1px solid var(--border); }
+.mockbar { position: fixed; right: 12px; bottom: 12px; font-size: 11px; color: var(--muted); background: var(--surface-solid); border: 1px solid var(--border); border-radius: 10px; padding: 6px 10px; }
+@media (max-width: 600px) { .stats { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<!-- inline icons (lucide paths, ISC licence): shield-alert, sparkles, sliders, history, download, info -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></symbol>
+  <symbol id="i-spark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.94 14.06 4 20M21 3l-6.06 5.94"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l4 2"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 15V3M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5"/></symbol>
+</svg>
+
+<div class="wrap">
+  <h1>Visual upgrades: decision mock</h1>
+  <p class="muted">Moneylyzer 1.7.0 · 2026-12-06 · dark theme · tokens copied from <code>frontend/src/styles.css</code>. Requests, verbatim (numbered):</p>
+  <ol class="muted" style="font-size:13px; line-height:1.6">
+    <li><b>#1</b> "The warning box should be a popover (reuse existing) upon tapping the shares full detail button. Inside the popover we can keep the change button which takes the user to the privacy settings."</li>
+    <li><b>#2</b> "Better separation is needed between recommended/built-in AI prompt label buttons and user actions buttons above them. Not just space, different feel/look."</li>
+    <li><b>#3</b> "More questions button should be less questions if kept this way, but a new 2-layer mechanic would be better: 'Recommended AI conversation starters', the popover opens on tap with all the buttons."</li>
+    <li><b>#4</b> "On the gold screenshot the note/description is too close to the components below, padding/margin needed."</li>
+    <li><b>#5</b> "On the mobile screenshot the top and the bottom should be seamless, not a different colour."</li>
+  </ol>
+
+  <!-- ===================== #1 #2 #3 ===================== -->
+  <section class="block" id="ai">
+    <h2><span class="req">#1</span><span class="req">#2</span><span class="req">#3</span>AI analyst header</h2>
+    <p class="muted">Tap the amber pill and the starters button: they behave as proposed. Switch variants and width below.</p>
+    <div class="opts" role="group" aria-label="Variant">
+      <button data-variant="now" aria-pressed="false">Today (1.7.0)</button>
+      <button data-variant="a" aria-pressed="true">A · one "Conversation starters" button</button>
+      <button data-variant="b" aria-pressed="false">B · 3 suggestions inline + "All starters"</button>
+    </div>
+    <div class="opts" role="group" aria-label="Width">
+      <button data-width="desk" aria-pressed="true">Desktop</button>
+      <button data-width="phone" aria-pressed="false">Phone 390 px</button>
+    </div>
+
+    <div class="frame" id="aiframe">
+      <!-- TODAY -->
+      <div class="card" data-show="now">
+        <div class="chat-head">
+          <span class="share-pill warn"><svg><use href="#i-shield"/></svg>Shares full detail</span>
+          <span class="btn"><svg><use href="#i-sliders"/></svg>Models, rules &amp; persona</span>
+          <span class="btn"><svg><use href="#i-download"/></svg>Export</span>
+          <span class="btn"><svg><use href="#i-history"/></svg>Recent</span>
+          <span class="btn">New conversation</span>
+        </div>
+        <div class="chips" style="margin-top:14px" id="todaychips"></div>
+        <div class="alert-warn" style="margin-top:12px"><svg><use href="#i-shield"/></svg><div><b>Full detail is on for Claude (subscription login).</b> Each question sends your amounts, quantities, costs, realized profit, purchase and sale dates, platforms and holding notes to its provider, linked to your account there. <span class="btn" style="margin-left:4px">Change</span></div></div>
+      </div>
+
+      <!-- PROPOSED (A and B share the toolbar and the #1 popover) -->
+      <div class="card" data-show="a b">
+        <div class="toolbar">
+          <span class="anchor">
+            <button class="share-pill warn" type="button" aria-haspopup="dialog" aria-expanded="false" id="sharebtn"><svg><use href="#i-shield"/></svg>Shares full detail</button>
+            <div class="pop glass" role="dialog" aria-label="What this model sees" id="sharepop" hidden style="top:40px; left:0">
+              <div class="pop-title"><svg width="16" height="16" style="color:var(--warn)"><use href="#i-shield"/></svg>Full detail is on</div>
+              <p>Claude (subscription login) gets your amounts, quantities, costs, realized profit, purchase and sale dates, platforms and holding notes with each question, linked to your account there.</p>
+              <span class="btn">Change on Data &amp; privacy</span>
+            </div>
+          </span>
+          <span class="spacer"></span>
+          <span class="btn"><svg><use href="#i-sliders"/></svg>Models, rules &amp; persona</span>
+          <span class="btn"><svg><use href="#i-download"/></svg>Export</span>
+          <span class="btn"><svg><use href="#i-history"/></svg>Recent</span>
+          <span class="btn">New conversation</span>
+        </div>
+        <div class="starters-row">
+          <span class="anchor">
+            <button class="starter-btn" type="button" aria-haspopup="dialog" aria-expanded="false" id="startbtn"><svg><use href="#i-spark"/></svg><span data-show="a">Conversation starters</span><span data-show="b">All starters (12)</span></button>
+            <div class="pop glass wide" role="dialog" aria-label="Conversation starters" id="startpop" hidden style="top:46px; left:0">
+              <div class="pop-title"><svg width="16" height="16" style="color:var(--accent2)"><use href="#i-spark"/></svg>Conversation starters</div>
+              <p class="muted" style="margin:0">Ready-made questions. Tap one to send it.</p>
+              <div class="starter-grid" id="startgrid"></div>
+            </div>
+          </span>
+          <span data-show="b" class="chips" id="inlinesuggest" style="gap:8px"></span>
+        </div>
+      </div>
+    </div>
+    <div class="note" data-show="now">Today: the amber box is always on screen; prompt chips and action buttons share the same pill look, so they read as one row of controls; "More questions" expands to 12 chips in place.</div>
+    <div class="note" data-show="a b"><b>#1</b> The amber pill is now a button that opens the existing glass popover (same style as the ⓘ explanations) with the warning and a "Change on Data &amp; privacy" link; the permanent box is gone. <b>#2</b> Two rows with two jobs: actions in a toolbar row (ghost pills, right-aligned, a divider under them); starters below in a different shape (rounded rectangle, gradient outline, sparkle icon). <b>#3</b> <span data-show="a">One "Conversation starters" button; all 12 open in a popover grid.</span><span data-show="b">The 3 most used stay visible as dashed suggestion cards; "All starters (12)" opens the same popover grid.</span></div>
+  </section>
+
+  <!-- ===================== #4 ===================== -->
+  <section class="block" id="gold">
+    <h2><span class="req">#4</span>Gold holding: space under the price note</h2>
+    <div class="cols">
+      <div>
+        <div class="label">Today: margin-bottom 0 (the note sits on the cards)</div>
+        <div class="frame">
+          <div class="hold-meta"><span class="hold-chip">GCF</span>GCF · Commodity · USD · GC=F</div>
+          <p class="sub symnote-before" style="margin-top:8px">Priced from COMEX gold futures, USD per troy ounce, about 1% above the spot price a broker shows.</p>
+          <div class="stats"><div class="card stat"><div class="k">Value</div><div class="mid">225 266 Ft</div><div class="sub">0,174559 troy ounces</div></div><div class="card stat"><div class="k">Price per unit</div><div class="mid">3 783,30 USD</div></div></div>
+        </div>
+      </div>
+      <div>
+        <div class="label">Proposed: 8 px above, the page gap (16 px; 12 px on phones) below</div>
+        <div class="frame">
+          <div class="hold-meta"><span class="hold-chip">GCF</span>GCF · Commodity · USD · GC=F</div>
+          <p class="sub symnote-after">Priced from COMEX gold futures, USD per troy ounce, about 1% above the spot price a broker shows.</p>
+          <div class="stats"><div class="card stat"><div class="k">Value</div><div class="mid">225 266 Ft</div><div class="sub">0,174559 troy ounces</div></div><div class="card stat"><div class="k">Price per unit</div><div class="mid">3 783,30 USD</div></div></div>
+        </div>
+      </div>
+    </div>
+    <div class="note">Same spacing the warning alerts on that page use (<code>margin-bottom: var(--gap)</code>), so the header rhythm is one rule, not a one-off number.</div>
+  </section>
+
+  <!-- ===================== #5 ===================== -->
+  <section class="block" id="edges">
+    <h2><span class="req">#5</span>iPhone: seamless top and bottom</h2>
+    <p class="muted">Cause: Safari paints its status-bar and toolbar areas from the page's <i>background colour</i> (<span class="swatch" style="background:#0b0d17"></span> <code>#0b0d17</code>). The visible page is lighter: a purple/cyan gradient layer on top of it, and a frosted tab bar (<span class="swatch" style="background:#151829"></span> ~<code>#151829</code>). The app sends no <code>theme-color</code>. These options can't be judged on a desktop: Safari's own bars only exist on the phone.</p>
+    <div class="opts" role="group" aria-label="Edge option">
+      <button data-edge="now" aria-pressed="false">Today</button>
+      <button data-edge="a" aria-pressed="true">A · bars take the tab-bar colour</button>
+      <button data-edge="b" aria-pressed="false">B · page fades to the base colour at both edges</button>
+    </div>
+    <div class="cols" style="align-items:start">
+      <div class="phone-shell" id="phone">
+        <div class="status" id="ph-status"><span>7:22</span><span>5G ▮</span></div>
+        <div class="page" id="ph-page">
+          <div class="card"><b>ASML Holding N.V.</b><br>ID ASML · Stock · EUR</div>
+          <div class="card"><b>VanEck Video Gaming and eSports</b><br>ID ESP0 · ETF · EUR</div>
+          <div class="card"><b>TKO Group Holdings</b><br>ID TKO · Stock · USD</div>
+        </div>
+        <div class="tabs" id="ph-tabs"><span>Overview</span><span>AI analyst</span><span>Holdings</span><span>Markets</span><span>Settings</span></div>
+        <div class="safari" id="ph-safari"><span class="urlpill">money.b3rc1.hu</span></div>
+      </div>
+      <div>
+        <table>
+          <tr><th>Option</th><th>Change</th><th>Trade-off</th></tr>
+          <tr><td>Today</td><td>none</td><td>Status bar and Safari's bottom area are <code>#0b0d17</code>, darker than both the page top and the tab bar.</td></tr>
+          <tr><td><b>A</b></td><td><code>&lt;meta name="theme-color" content="#151829"&gt;</code> (and a light-theme value), <code>html { background: #151829 }</code></td><td>The bottom continues the tab bar exactly; the top becomes the same colour, a touch lighter than the page's darkest corner. Smallest change. <b>Recommended.</b></td></tr>
+          <tr><td>B</td><td>the gradient layer fades to <code>#0b0d17</code> in the top 80 px; the tab bar becomes opaque <code>#0b0d17</code></td><td>Matches today's bar colour without touching Safari settings, but the tab bar loses its frosted look and the page top gets darker.</td></tr>
+        </table>
+        <p class="note">Open question: iOS 26 Safari tints from page colours, not reliably from <code>theme-color</code> alone; A sets both. Confirm on your iPhone after deploy; the change is two lines and easy to switch to B.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="block">
+    <h2>Open questions</h2>
+    <div class="tablewrap"><table>
+      <tr><th>#</th><th>Question</th><th>Mock assumes</th></tr>
+      <tr><td>#3</td><td>A (one button) or B (3 inline + all)?</td><td>A is closer to your "2-layer" wording; B keeps one-tap access to the three you use most.</td></tr>
+      <tr><td>#3</td><td>In B, which 3? There is no usage data.</td><td>The first three of today's order: Daily briefing, Monthly check-up, Diversification score.</td></tr>
+      <tr><td>#1</td><td>When the model shares relative figures only (green pill), does it open a popover too?</td><td>Yes, the same popover saying "relative figures only" with the same link; no warning colour.</td></tr>
+      <tr><td>#3</td><td>Keep the starters visible in an empty conversation (the first screen)?</td><td>Yes: the empty state keeps its own hint and the starters button sits right under the toolbar.</td></tr>
+      <tr><td>#5</td><td>A or B</td><td>A, to be checked on the phone.</td></tr>
+    </table></div>
+  </section>
+</div>
+<div class="mockbar"><!-- mock-only: nothing here ships -->Mock · not the app</div>
+
+<script>
+// Real labels: frontend/src/advisor.ts QUICK_PROMPTS (1.7.0); the app shows the first 7 before "More questions".
+const LABELS = ["Daily briefing","Monthly check-up","Diversification score","SWOT analysis","Risk & safety score","Set up a goal","Platforms & fees","Stress test","Five perspectives","Rules & drift check","Buying habits","What to watch next"];
+const chip = (t, cls) => { const b = document.createElement("button"); b.type = "button"; b.className = cls; b.textContent = t; return b; };
+const today = document.getElementById("todaychips");
+LABELS.slice(0, 7).forEach(t => today.append(chip(t, "chip")));
+const more = chip("More questions ▾", "chip chip-more"); today.append(more);
+more.onclick = () => { if (more.dataset.open) return; LABELS.slice(7).forEach(t => today.insertBefore(chip(t, "chip"), more)); more.textContent = "Fewer questions ▴"; more.dataset.open = 1; };
+LABELS.forEach(t => document.getElementById("startgrid").append(chip(t, "")));
+const inline = document.getElementById("inlinesuggest");
+LABELS.slice(0, 3).forEach(t => { const b = chip(t, "suggest"); b.insertAdjacentHTML("afterbegin", '<svg><use href="#i-spark"/></svg>'); inline.append(b); });
+
+function setVariant(v) {
+  document.querySelectorAll("[data-variant]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.variant === v)));
+  document.querySelectorAll("[data-show]").forEach(el => { el.hidden = !el.dataset.show.split(" ").includes(v); });
+}
+document.querySelectorAll("[data-variant]").forEach(b => b.onclick = () => setVariant(b.dataset.variant));
+setVariant("a");
+document.querySelectorAll("[data-width]").forEach(b => b.onclick = () => {
+  document.querySelectorAll("[data-width]").forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+  document.getElementById("aiframe").classList.toggle("phone", b.dataset.width === "phone");
+});
+function popover(btnId, popId) {
+  const btn = document.getElementById(btnId), pop = document.getElementById(popId);
+  btn.onclick = (e) => { e.stopPropagation(); const open = pop.hidden; document.querySelectorAll(".pop").forEach(p => p.hidden = true); pop.hidden = !open; btn.setAttribute("aria-expanded", String(open)); };
+  pop.onclick = (e) => e.stopPropagation();
+}
+popover("sharebtn", "sharepop"); popover("startbtn", "startpop");
+document.addEventListener("click", () => document.querySelectorAll(".pop").forEach(p => p.hidden = true));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") document.querySelectorAll(".pop").forEach(p => p.hidden = true); });
+
+const EDGES = {
+  now: { bar: "#0b0d17", tabs: "color-mix(in srgb, #151829 82%, transparent)", page: "var(--bg) var(--bg2)" },
+  a:   { bar: "#151829", tabs: "color-mix(in srgb, #151829 82%, transparent)", page: "var(--bg) var(--bg2)" },
+  b:   { bar: "#0b0d17", tabs: "#0b0d17", page: "linear-gradient(#0b0d17, transparent 80px), var(--bg2), var(--bg)" },
+};
+function setEdge(k) {
+  document.querySelectorAll("[data-edge]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.edge === k)));
+  const e = EDGES[k];
+  document.getElementById("ph-status").style.background = e.bar;
+  document.getElementById("ph-safari").style.background = e.bar;
+  document.getElementById("ph-tabs").style.background = e.tabs;
+  document.getElementById("ph-page").style.background = e.page;
+}
+document.querySelectorAll("[data-edge]").forEach(b => b.onclick = () => setEdge(b.dataset.edge));
+setEdge("a");
+</script>
+</body>
+</html>
