@@ -7,7 +7,7 @@ import { AI_ANSWER_NOTE } from "../legal";
 import { MAX_QUESTION, QUICK_PROMPTS, clearChat, conversationLevel, conversationMarkdown, freshChat, historyBefore, loadChat, memoryStart, newId, safeUrl, saveChat, takeQueuedQuestion, type Chat, type ChatMessage } from "../advisor";
 import { copyText, downloadText } from "../clipboard";
 import { MAX_FILES, MAX_TOTAL_BYTES, addFiles, fileSize, type PendingFile } from "../attachments";
-import { ApiError, FULL_DETAIL_ITEMS, RELATIVE_ITEMS, endpoints, errorMessage, type Effort, type ProposalCard, type Provider } from "../api";
+import { ApiError, FULL_DETAIL_ITEMS, RELATIVE_ITEMS, endpoints, errorMessage, type AskBody, type Effort, type ProposalCard, type Provider } from "../api";
 import { ProposalCards, adjustPrefix, type CardStatus } from "../components/ai/ProposalCards";
 import { effortPhrase } from "../effort";
 import { ModelMenu, chatModel, withEffort } from "../components/ai/ChatPickers";
@@ -17,6 +17,10 @@ import { Markdown } from "../components/Markdown";
 import { useResource, useTitle } from "../hooks";
 import { useLive } from "../live";
 import { Link, navigate, useSearch } from "../router";
+import { answerPreview, stepLabel, visibleSteps, type Step } from "../stream";
+
+const PREVIEW_EVERY_MS = 120; // how often the text being written is redrawn (each redraw re-parses the Markdown)
+const MAX_STEPS = 5;
 
 export function AdvisorPage() {
   useTitle("AI analyst");
@@ -29,6 +33,12 @@ export function AdvisorPage() {
   const chatRef = useRef(chat);
   chatRef.current = chat;
   const [waiting, setWaiting] = useState(false);
+  // While an answer streams in: the steps the model took and the text written so far (redrawn at most every
+  // PREVIEW_EVERY_MS from the ref, which every piece of text lands in at once).
+  const [steps, setSteps] = useState<Step[]>([]);
+  const [written, setWritten] = useState("");
+  const writtenRef = useRef("");
+  const redraw = useRef<number | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   // the model's sharing level changed (409): retrying cannot work, only a new conversation
   const [stale, setStale] = useState(false);
@@ -102,17 +112,20 @@ export function AdvisorPage() {
     }
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     endRef.current?.scrollIntoView({ block: "end", behavior: reduce ? "auto" : "smooth" });
-  }, [chat.messages.length, waiting, failure]);
+  }, [chat.messages.length, waiting, failure, steps.length, written !== ""]);
 
   const run = useCallback(
     async (question: string, before: ChatMessage[], holding: string | null, turnId: string, sending: PendingFile[] = []) => {
       busy.current = true;
       setWaiting(true);
+      setSteps([]);
+      writtenRef.current = "";
+      setWritten("");
       setFailure(null);
       setRecent(false); // nothing may switch or delete the conversation while its answer is on the way
       const started = chatRef.current.conversationId;
       try {
-        const body: Parameters<typeof endpoints.ask>[0] = { question, history: historyBefore(before, before.length) };
+        const body: AskBody = { question, history: historyBefore(before, before.length) };
         const level = conversationLevel(before);
         if (level) body.expected_level = level;
         const pid = chatRef.current.providerId;
@@ -123,7 +136,20 @@ export function AdvisorPage() {
         body.turn_id = turnId; // a retry replaces the saved answer instead of adding the question twice
         if (sending.length) body.attachments = sending.map((f) => ({ name: f.name, data: f.data }));
         if (holding) body.instrument_id = holding;
-        const res = await endpoints.ask(body);
+        const res = await endpoints.askStream(body, (p) => {
+          if (p.type === "step") {
+            // a web search or page read after some text: that text was the model thinking aloud, not the answer
+            if (p.step.kind !== "thinking") writtenRef.current = "";
+            setWritten(writtenRef.current);
+            setSteps((s) => [...s, p.step]);
+            return;
+          }
+          writtenRef.current += p.delta;
+          redraw.current ??= window.setTimeout(() => {
+            redraw.current = null;
+            setWritten(writtenRef.current);
+          }, PREVIEW_EVERY_MS);
+        });
         if (lastFiles.current?.turnId === turnId) lastFiles.current = null; // answered: no retry will need them
         if (chatRef.current.conversationId !== started) return; // another conversation is on screen now
         setChat((c) => ({
@@ -138,6 +164,8 @@ export function AdvisorPage() {
           providers.reload();
         }
       } finally {
+        if (redraw.current !== null) window.clearTimeout(redraw.current);
+        redraw.current = null;
         busy.current = false;
         setWaiting(false);
       }
@@ -369,12 +397,7 @@ export function AdvisorPage() {
               )}
             </Fragment>
           ))}
-          {waiting && (
-            <div className="msg assistant pending" role="status">
-              <span className="spinner" aria-hidden="true" /> The AI analyst is thinking
-              {selected ? ` (${selected.model}${effort ? `, ${effortPhrase(effort)}` : ""})` : ""}… this can take up to two minutes.
-            </div>
-          )}
+          {waiting && <Pending steps={steps} written={written} model={selected ? `${selected.model}${effort ? `, ${effortPhrase(effort)}` : ""}` : null} />}
           {failure && !waiting && (
             <Alert tone="err">
               {failure}
@@ -538,6 +561,45 @@ function CopyButton({ text }: { text: string }) {
         {state === "done" ? "Answer copied" : state === "failed" ? "Could not copy the answer" : ""}
       </span>
     </>
+  );
+}
+
+/** The answer on its way: what the model is doing (the newest steps) and the text it has written so far. */
+function Pending({ steps, written, model }: { steps: Step[]; written: string; model: string | null }) {
+  const preview = answerPreview(written);
+  const all = preview.trim() ? [...steps, { kind: "writing", detail: null }] : steps;
+  const { shown, hidden } = visibleSteps(all, MAX_STEPS);
+  const last = shown[shown.length - 1];
+  const current = last ? stepLabel(last) : "";
+  return (
+    <div className={`msg assistant pending${preview.trim() ? " has-preview" : ""}`}>
+      <div className="pending-head" role="status">
+        <span className="spinner" aria-hidden="true" />
+        <span>
+          The AI analyst is working{model ? ` (${model})` : ""}… Deep research can take several minutes.
+          {current && <span className="sr-only"> {current}.</span>}
+        </span>
+      </div>
+      {shown.length > 0 && (
+        <ol className="answer-steps" aria-label="What the analyst has done so far">
+          {hidden > 0 && <li className="answer-steps-more">{hidden === 1 ? "1 earlier step" : `${hidden} earlier steps`}</li>}
+          {shown.map((s, i) => {
+            const now = i === shown.length - 1;
+            return (
+              <li key={hidden + i} className={now ? "now" : undefined}>
+                {now ? <span className="spinner" aria-hidden="true" /> : <Check aria-hidden="true" />}
+                <span>{stepLabel(s)}</span>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+      {preview.trim() && (
+        <div className="msg-preview" aria-busy="true">
+          <Markdown source={preview} />
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -42,7 +42,8 @@ export type Inline =
 const FENCE = /^( {0,3})(`{3,}|~{3,})\s*([^\s`]*)[^`]*$/;
 const HR = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
 const SETEXT = /^ {0,3}(=+|-+)\s*$/;
-const HEADING = /^ {0,3}(#{1,6})(?:\s+(.*?))?\s*$/;
+// No lazy group before a trailing \s*: on a long run of spaces that backtracks quadratically
+const HEADING = /^ {0,3}(#{1,6})(?:[ \t]+(.*))?$/;
 const QUOTE = /^ {0,3}>\s?/;
 // "•" too: answers pasted from documents use it, and the earlier renderer took it
 const LIST = /^( {0,3})([-*+•]|\d{1,9}[.)])( +|$)(.*)$/;
@@ -116,10 +117,19 @@ function startsBlock(line: string): boolean {
   return FENCE.test(line) || HR.test(line) || HEADING.test(line) || QUOTE.test(line) || LIST.test(line) || FOOTDEF.test(line);
 }
 
+/** A heading's text without its optional closing run of "#" (which must follow a space), in linear time. */
+function headingText(raw: string): string {
+  const text = raw.trimEnd();
+  let end = text.length;
+  while (end > 0 && text[end - 1] === "#") end--;
+  if (end === 0) return "";
+  return end < text.length && (text[end - 1] === " " || text[end - 1] === "\t") ? text.slice(0, end).trimEnd() : text;
+}
+
 function paragraphText(lines: string[]): string {
   let out = "";
   lines.forEach((raw, k) => {
-    const hard = / {2,}$/.test(raw) || /\\$/.test(raw.trimEnd());
+    const hard = raw.endsWith("  ") || /\\$/.test(raw.trimEnd());
     const line = raw.trim().replace(/\\$/, "").trimEnd();
     out += line;
     if (k < lines.length - 1) out += hard ? "\n" : " ";
@@ -215,7 +225,7 @@ function parseLines(lines: string[], notes: { id: string; text: string }[]): Blo
     const h = HEADING.exec(line);
     if (h) {
       flush();
-      blocks.push({ t: "h", level: level((h[1] as string).length), text: (h[2] ?? "").replace(/\s+#+\s*$/, "").replace(/^#+$/, "") });
+      blocks.push({ t: "h", level: level((h[1] as string).length), text: headingText(h[2] ?? "") });
       i++;
       continue;
     }
