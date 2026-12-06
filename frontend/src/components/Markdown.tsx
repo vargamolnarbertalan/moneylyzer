@@ -1,148 +1,159 @@
-// A tiny, safe Markdown renderer: headings, paragraphs, **bold**, *italic*, `code`, lists, quotes, rules, fenced code.
-// It builds React elements only (never dangerouslySetInnerHTML); links and raw HTML stay plain text.
-import { Fragment, type ReactNode } from "react";
+// Renders the AI analyst's answers as GitHub-style Markdown (the parser is src/markdown.ts). It builds React
+// elements only (never dangerouslySetInnerHTML), so raw HTML stays text. Links show their text and address but are
+// not clickable, and images are never loaded: an answer can be steered by a file or a web page, and loading an image
+// URL is the classic way to carry data out of a chat.
+import type { ReactNode } from "react";
+import { inlineTokens, parseBlocks, type Block, type Inline, type ListItem } from "../markdown";
 
-type Block =
-  | { t: "h"; level: 3 | 4 | 5; text: string }
-  | { t: "p"; text: string }
-  | { t: "ul"; items: string[] }
-  | { t: "ol"; items: string[] }
-  | { t: "quote"; text: string }
-  | { t: "hr" }
-  | { t: "code"; text: string };
-
-const BULLET = /^\s*[-*•]\s+(.*)$/;
-const ORDERED = /^\s*\d+[.)]\s+(.*)$/;
-const HEADING = /^(#{1,6})\s+(.*?)\s*#*\s*$/;
-
-export function parseBlocks(source: string): Block[] {
-  const lines = source.replace(/\r\n?/g, "\n").split("\n");
-  const blocks: Block[] = [];
-  let para: string[] = [];
-  const flush = () => {
-    if (para.length) blocks.push({ t: "p", text: para.join(" ") });
-    para = [];
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] as string;
-
-    if (/^\s*```/.test(line)) {
-      flush();
-      const body: string[] = [];
-      i++;
-      while (i < lines.length && !/^\s*```/.test(lines[i] as string)) body.push(lines[i++] as string);
-      blocks.push({ t: "code", text: body.join("\n") });
-      continue;
+function renderInline(nodes: Inline[], key = "i"): ReactNode[] {
+  return nodes.map((n, k) => {
+    const id = `${key}.${k}`;
+    switch (n.t) {
+      case "text":
+        return n.value;
+      case "code":
+        return <code key={id}>{n.value}</code>;
+      case "br":
+        return <br key={id} />;
+      case "strong":
+        return <strong key={id}>{renderInline(n.children, id)}</strong>;
+      case "em":
+        return <em key={id}>{renderInline(n.children, id)}</em>;
+      case "del":
+        return <del key={id}>{renderInline(n.children, id)}</del>;
+      case "fnref":
+        return (
+          <sup key={id} className="md-fnref">
+            [{n.id}]
+          </sup>
+        );
+      case "image":
+        return (
+          <span key={id} className="md-image" title={n.url}>
+            [image{n.alt ? `: ${n.alt}` : ""}]
+          </span>
+        );
+      case "link": {
+        const label = renderInline(n.children, id);
+        const plain = n.children.length === 1 && n.children[0]?.t === "text" && n.children[0].value === n.url;
+        return (
+          <span key={id} className="md-link">
+            {label}
+            {!plain && n.url && <span className="md-url"> ({n.url})</span>}
+          </span>
+        );
+      }
+      default:
+        return null;
     }
-    if (!line.trim()) {
-      flush();
-      continue;
-    }
-    if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) {
-      flush();
-      blocks.push({ t: "hr" });
-      continue;
-    }
-    const h = HEADING.exec(line);
-    if (h) {
-      flush();
-      // Page headings are h1/h2 already; the answer's headings start at h3.
-      const level = Math.min(5, Math.max(3, (h[1] as string).length + 1)) as 3 | 4 | 5;
-      blocks.push({ t: "h", level, text: h[2] as string });
-      continue;
-    }
-    const ul = BULLET.exec(line);
-    if (ul) {
-      flush();
-      const items = [ul[1] as string];
-      while (i + 1 < lines.length && BULLET.test(lines[i + 1] as string)) items.push((BULLET.exec(lines[++i] as string) as RegExpExecArray)[1] as string);
-      blocks.push({ t: "ul", items });
-      continue;
-    }
-    const ol = ORDERED.exec(line);
-    if (ol) {
-      flush();
-      const items = [ol[1] as string];
-      while (i + 1 < lines.length && ORDERED.test(lines[i + 1] as string)) items.push((ORDERED.exec(lines[++i] as string) as RegExpExecArray)[1] as string);
-      blocks.push({ t: "ol", items });
-      continue;
-    }
-    if (/^\s*>\s?/.test(line)) {
-      flush();
-      const quoted = [line.replace(/^\s*>\s?/, "")];
-      while (i + 1 < lines.length && /^\s*>\s?/.test(lines[i + 1] as string)) quoted.push((lines[++i] as string).replace(/^\s*>\s?/, ""));
-      blocks.push({ t: "quote", text: quoted.join(" ") });
-      continue;
-    }
-    para.push(line.trim());
-  }
-  flush();
-  return blocks;
+  });
 }
 
-const INLINE = /(\*\*[^*]+?\*\*|__[^_]+?__|`[^`]+?`|\*[^*\s](?:[^*]*[^*\s])?\*|(?<![\w])_[^_\s](?:[^_]*[^_\s])?_(?![\w]))/g;
+const inline = (text: string, key?: string) => renderInline(inlineTokens(text), key);
 
-function inline(text: string, keyBase = "i"): ReactNode[] {
-  const out: ReactNode[] = [];
-  let last = 0;
-  let k = 0;
-  for (const m of text.matchAll(INLINE)) {
-    const tok = m[0];
-    const at = m.index ?? 0;
-    if (at > last) out.push(text.slice(last, at));
-    const key = `${keyBase}${k++}`;
-    if (tok.startsWith("**") || tok.startsWith("__")) out.push(<strong key={key}>{inline(tok.slice(2, -2), key)}</strong>);
-    else if (tok.startsWith("`")) out.push(<code key={key}>{tok.slice(1, -1)}</code>);
-    else out.push(<em key={key}>{inline(tok.slice(1, -1), key)}</em>);
-    last = at + tok.length;
-  }
-  if (last < text.length) out.push(text.slice(last));
-  return out;
-}
-
-export function Markdown({ source }: { source: string }) {
-  const blocks = parseBlocks(source);
+function Item({ item }: { item: ListItem }) {
+  const only = item.blocks.length === 1 ? item.blocks[0] : undefined;
+  // a "tight" item (one paragraph) renders inline, without a paragraph's margins
+  const body = only && only.t === "p" ? inline(only.text) : <Blocks blocks={item.blocks} />;
+  if (item.task === null) return <li>{body}</li>;
   return (
-    <div className="md">
+    <li className="md-task">
+      <input type="checkbox" checked={item.task} disabled aria-label={item.task ? "Done" : "Not done"} />
+      <span>{body}</span>
+    </li>
+  );
+}
+
+function Blocks({ blocks }: { blocks: Block[] }) {
+  return (
+    <>
       {blocks.map((b, i) => {
         switch (b.t) {
           case "h": {
-            const Tag = `h${b.level}` as "h3" | "h4" | "h5";
+            const Tag = `h${b.level}` as "h3" | "h4" | "h5" | "h6";
             return <Tag key={i}>{inline(b.text)}</Tag>;
           }
           case "p":
             return <p key={i}>{inline(b.text)}</p>;
-          case "ul":
-            return (
+          case "list": {
+            const items = b.items.map((it, j) => <Item key={j} item={it} />);
+            return b.ordered ? (
+              <ol key={i} start={b.start !== 1 ? b.start : undefined}>
+                {items}
+              </ol>
+            ) : (
               <ul key={i}>
-                {b.items.map((it, j) => (
-                  <li key={j}>{inline(it)}</li>
-                ))}
+                {items}
               </ul>
             );
-          case "ol":
-            return (
-              <ol key={i}>
-                {b.items.map((it, j) => (
-                  <li key={j}>{inline(it)}</li>
-                ))}
-              </ol>
-            );
+          }
           case "quote":
-            return <blockquote key={i}>{inline(b.text)}</blockquote>;
+            return (
+              <blockquote key={i}>
+                <Blocks blocks={b.blocks} />
+              </blockquote>
+            );
           case "hr":
             return <hr key={i} />;
           case "code":
             return (
-              <pre key={i}>
-                <code>{b.text}</code>
-              </pre>
+              <div key={i} className="md-code">
+                {b.lang && <span className="md-lang">{b.lang}</span>}
+                <pre>
+                  <code>{b.text}</code>
+                </pre>
+              </div>
+            );
+          case "table":
+            // a wide table scrolls inside its own box; the page never scrolls sideways
+            return (
+              <div key={i} className="md-table" tabIndex={0} role="region" aria-label="Table">
+                <table>
+                  <thead>
+                    <tr>
+                      {b.head.map((cell, j) => (
+                        <th key={j} scope="col" style={b.align[j] ? { textAlign: b.align[j] ?? undefined } : undefined}>
+                          {inline(cell, `h${j}`)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {b.rows.map((row, r) => (
+                      <tr key={r}>
+                        {row.map((cell, j) => (
+                          <td key={j} style={b.align[j] ? { textAlign: b.align[j] ?? undefined } : undefined}>
+                            {inline(cell, `c${r}-${j}`)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            );
+          case "footnotes":
+            return (
+              <section key={i} className="md-footnotes" aria-label="Footnotes">
+                {b.items.map((f) => (
+                  <p key={f.id}>
+                    <sup className="md-fnref">[{f.id}]</sup> {inline(f.text)}
+                  </p>
+                ))}
+              </section>
             );
           default:
-            return <Fragment key={i} />;
+            return null;
         }
       })}
+    </>
+  );
+}
+
+export function Markdown({ source }: { source: string }) {
+  return (
+    <div className="md">
+      <Blocks blocks={parseBlocks(source)} />
     </div>
   );
 }
