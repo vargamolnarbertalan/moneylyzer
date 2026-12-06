@@ -1,5 +1,6 @@
 // Fetch wrapper + the API contract types (FastAPI backend on the same origin).
 import type { Part } from "./backup";
+import { sseParser, type Step } from "./stream";
 
 export type Nullable<T> = T | null;
 
@@ -676,6 +677,61 @@ async function postForFile(path: string, body: unknown): Promise<{ blob: Blob; d
   return { blob: await res.blob(), disposition: res.headers.get("content-disposition") };
 }
 
+export type AskBody = { question: string; history: ChatTurn[]; provider_id?: string; instrument_id?: string; expected_level?: DataLevel; effort?: Effort; conversation_id?: string; turn_id?: string; attachments?: { name: string; data: string }[] };
+/** Progress of a streamed answer: a step the model took, or the next piece of its text. */
+export type AskProgress = { type: "step"; step: Step } | { type: "text"; delta: string };
+
+const DROPPED = "The connection dropped before the answer arrived. If the analyst finished it, it is saved under Recent; otherwise try again.";
+
+/** POST /api/advisor/ask/stream: progress goes to `onProgress` as it arrives; resolves with the answer, or
+ * throws an ApiError with the status the server reported (409: the model's sharing level changed). */
+async function askStream(body: AskBody, onProgress: (p: AskProgress) => void): Promise<AdvisorAnswer> {
+  let res: Response;
+  try {
+    res = await fetch("/api/advisor/ask/stream", {
+      method: "POST",
+      headers: { Accept: "text/event-stream", "Content-Type": "application/json", "X-Requested-With": "lia" },
+      body: JSON.stringify(body),
+      credentials: "same-origin",
+    });
+  } catch {
+    throw new ApiError(0, "Cannot reach the server; check that it is running");
+  }
+  if (!res.ok || !res.body) {
+    let payload: unknown = null;
+    try {
+      payload = await res.json();
+    } catch {
+      payload = null;
+    }
+    if (res.status === 401) unauthorizedHandler?.();
+    throw new ApiError(res.status, detailMessage(res.status, payload));
+  }
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  const feed = sseParser();
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      for (const e of feed(value)) {
+        const data = JSON.parse(e.data) as Record<string, unknown>;
+        if (e.event === "done") return data as unknown as AdvisorAnswer;
+        if (e.event === "error") {
+          throw new ApiError(typeof data.status === "number" ? data.status : 502, typeof data.detail === "string" ? data.detail : "The answer failed.");
+        }
+        if (e.event === "step") onProgress({ type: "step", step: { kind: String(data.kind), detail: typeof data.detail === "string" ? data.detail : null } });
+        else if (e.event === "text" && typeof data.delta === "string") onProgress({ type: "text", delta: data.delta });
+      }
+    }
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError(0, DROPPED); // the connection broke half-way, or a garbled event
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  throw new ApiError(0, DROPPED); // the stream ended without an answer
+}
+
 export const api = {
   get: <T>(path: string, opts?: RequestOptions) => request<T>("GET", path, opts),
   post: <T>(path: string, body?: unknown, opts?: RequestOptions) => request<T>("POST", path, { ...opts, body }),
@@ -781,8 +837,9 @@ export const endpoints = {
   savePrefs: (changes: Record<string, unknown>) => api.patch<Record<string, unknown>>("/api/prefs", changes),
   saveAiSettings: (body: { persona?: string; preferences?: Partial<Preferences>; rules?: string[]; rules_expected?: string[] }) => api.put<AiSettings>("/api/ai/settings", body),
   /** expected_level: the level the conversation's answers were written at (409 if the model's level changed). */
-  ask: (body: { question: string; history: ChatTurn[]; provider_id?: string; instrument_id?: string; expected_level?: DataLevel; effort?: Effort; conversation_id?: string; turn_id?: string; attachments?: { name: string; data: string }[] }) =>
-    api.post<AdvisorAnswer>("/api/advisor/ask", body),
+  /** A question to the AI analyst, streamed: steps and text while the model works, so long research outlasts
+   * the proxy's read timeout. (/api/advisor/ask, the whole answer at once, stays for tabs from before 1.10.0.) */
+  askStream,
   research: () => api.get<Research>("/api/research"),
   risk: (range: "1Y" | "3Y") => api.get<RiskReport>(`/api/risk?range=${range}`),
   conversations: () => api.get<ConversationSummary[]>("/api/advisor/conversations"),

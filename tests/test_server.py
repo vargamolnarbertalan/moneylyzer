@@ -2,6 +2,7 @@
 import base64
 import io
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -811,6 +812,83 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertIn("unit_price or paid_amount", r.json()["detail"])
 
+    # ---------------------------------------------------------------- streamed answers (M-18)
+    @staticmethod
+    def sse(text: str) -> list[tuple[str, dict]]:
+        events = []
+        for block in text.split("\n\n"):
+            lines = [x for x in block.split("\n") if x and not x.startswith(":")]
+            if not lines:
+                continue
+            name = next(x[7:] for x in lines if x.startswith("event: "))
+            data = "\n".join(x[6:] for x in lines if x.startswith("data: "))
+            events.append((name, json.loads(data)))
+        return events
+
+    def test_a_streamed_answer_sends_steps_text_and_the_saved_answer(self):
+        self.setup_account()
+        answer = "\n".join(["Switch to euros.", "", "```moneylyzer-proposal",
+                            '{"type": "settings.base_currency", "currency": "EUR", "reason": "Most of it is in euros."}', "```"])
+
+        def fake_complete(provider, system, messages, attachments=None, on_event=None):
+            on_event({"type": "step", "kind": "search", "detail": "EUR share"})
+            on_event({"type": "text", "delta": "Switch "})
+            on_event({"type": "text", "delta": "to euros."})
+            return {"text": answer, "model": "m", "sources": []}
+
+        with mock.patch("analyzer.advisor.complete", fake_complete):
+            r = self.client.post("/api/advisor/ask/stream", headers=H,
+                                 json={"question": "Which currency?", "conversation_id": "conv-stream-1", "turn_id": "turn-stream-1"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.headers["content-type"].startswith("text/event-stream"))
+        self.assertEqual(r.headers["cache-control"], "no-store")
+        events = self.sse(r.text)
+        self.assertEqual(events[0], ("step", {"kind": "search", "detail": "EUR share"}))
+        self.assertEqual("".join(d["delta"] for n, d in events if n == "text"), "Switch to euros.")
+        name, done = events[-1]
+        self.assertEqual((name, done["text"], len(done["proposals"])), ("done", "Switch to euros.", 1))
+        saved = self.client.get("/api/advisor/conversations/conv-stream-1").json()["messages"]
+        self.assertEqual([m["role"] for m in saved], ["user", "assistant"])
+
+    def test_a_streamed_answer_reports_errors_as_events(self):
+        self.setup_account()
+        self.assertEqual(self.client.post("/api/advisor/ask/stream", json={"question": "q"}).status_code, 403)  # CSRF header
+        r = self.client.post("/api/advisor/ask/stream", headers=H, json={"question": "q", "instrument_id": "NOPE"})
+        self.assertEqual(r.status_code, 404)  # checked before the stream starts: a plain HTTP error
+        stale = {"question": "And now?", "history": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+                 "expected_level": "full"}
+        with mock.patch("analyzer.advisor.complete") as sent:
+            r = self.client.post("/api/advisor/ask/stream", headers=H, json=stale)
+        sent.assert_not_called()
+        self.assertEqual(self.sse(r.text)[-1][0], "error")
+        self.assertEqual(self.sse(r.text)[-1][1]["status"], 409)
+        with mock.patch("analyzer.advisor.complete", side_effect=llm.LLMError("Claude took longer than 10 minutes.")):
+            r = self.client.post("/api/advisor/ask/stream", headers=H, json={"question": "q"})
+        self.assertEqual(self.sse(r.text)[-1], ("error", {"status": 502, "detail": "Claude took longer than 10 minutes."}))
+        with mock.patch("analyzer.advisor.complete", side_effect=RuntimeError("/data/secret path")):
+            r = self.client.post("/api/advisor/ask/stream", headers=H, json={"question": "q"})
+        self.assertEqual(self.sse(r.text)[-1][1]["status"], 500)
+        self.assertNotIn("secret", r.text)  # an unexpected failure's details stay in the server log
+
+    def test_a_quiet_model_gets_keep_alives(self):
+        self.setup_account()
+
+        def slow(provider, system, messages, attachments=None, on_event=None):
+            time.sleep(0.4)
+            return {"text": "late", "model": "m", "sources": []}
+
+        with mock.patch("analyzer.advisor.complete", slow), mock.patch("server.main.STREAM_KEEPALIVE_SECONDS", 0.05):
+            r = self.client.post("/api/advisor/ask/stream", headers=H, json={"question": "q"})
+        self.assertIn(": keep-alive", r.text)
+        self.assertEqual(self.sse(r.text)[-1][1]["text"], "late")
+
+    def test_a_streamed_question_gets_the_attachment_body_limit(self):
+        self.setup_account()
+        raw = {**H, "Content-Type": "application/json"}
+        ask = '{"question": "hi", "history": "' + "x" * (2 * 1024 * 1024) + '"}'
+        self.assertEqual(self.client.post("/api/advisor/ask/stream", content=ask, headers=raw).status_code, 422)
+        big_ask = '{"question": "hi", "history": "' + "x" * (14 * 1024 * 1024) + '"}'
+        self.assertEqual(self.client.post("/api/advisor/ask/stream", content=big_ask, headers=raw).status_code, 413)
 
 if __name__ == "__main__":
     unittest.main()

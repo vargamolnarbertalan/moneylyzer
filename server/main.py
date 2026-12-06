@@ -53,6 +53,7 @@ MAX_JSON_BODY = 1024 * 1024
 MAX_ASK_BODY = 13 * 1024 * 1024
 MAX_MULTIPART_BODY = MAX_UPLOAD_BYTES + 1024 * 1024
 BACKUP_UPLOADS = ("/api/backup/preview", "/api/backup/import")
+ASK_PATHS = ("/api/advisor/ask", "/api/advisor/ask/stream")  # questions may carry attachments
 MAX_BACKUP_BODY = backup.MAX_FILE_BYTES + 1024 * 1024
 DEFAULT_DONATE_URL = "https://revolut.me/vargamolnarb"
 
@@ -85,7 +86,7 @@ def _signed_in(headers: dict) -> bool:
 def _body_limit(path: str, headers: dict) -> int:
     """The larger limits also need a session: those routes refuse anyone without one anyway, and an
     anonymous client must not make the server parse megabytes before the login check runs."""
-    big = path.startswith("/api/import/") or path == "/api/advisor/ask" or path in BACKUP_UPLOADS
+    big = path.startswith("/api/import/") or path in ASK_PATHS or path in BACKUP_UPLOADS
     if not big or not _signed_in(headers):
         return MAX_JSON_BODY
     if path in BACKUP_UPLOADS:
@@ -1096,8 +1097,8 @@ def ai_settings_save(body: SettingsBody, user: str = Depends(auth.require_user))
         raise HTTPException(409, str(exc)) from None
 
 
-@app.post("/api/advisor/ask")
-async def advisor_ask(body: AskBody, user: str = Depends(auth.require_user)):
+async def _ask_inputs(body: AskBody) -> tuple[dict, list]:
+    """What a question needs before the model runs: fresh enough prices, the holding, decoded files."""
     snapshot = hub.snapshot
     if snapshot is None or hub.quotes_age() > 2 * hub.seconds():  # after a pause with nobody watching: refresh first
         try:
@@ -1112,17 +1113,100 @@ async def advisor_ask(body: AskBody, user: str = Depends(auth.require_user)):
         files = attachments.decode([a.model_dump() for a in body.attachments])
     except attachments.AttachmentError as exc:
         raise HTTPException(400, str(exc)) from None
+    return snapshot, files
+
+
+def _ask(body: AskBody, snapshot: dict, files: list, on_event=None) -> dict:
+    return advisor.ask(body.provider_id, body.question, body.history, snapshot, body.instrument_id,
+                       expected_level=body.expected_level, effort=body.effort, conversation_id=body.conversation_id,
+                       turn_id=body.turn_id, files=files, on_event=on_event)
+
+
+def _ask_failure(exc: Exception) -> tuple[int, str] | None:
+    """The HTTP status and message for an expected failure of a question; None for an unexpected one."""
+    if isinstance(exc, advisor.LevelChanged):
+        return 409, str(exc)
+    if isinstance(exc, KeyError):
+        return 404, str(exc)
+    if isinstance(exc, llm.LLMError):
+        return 502, str(exc)
+    if isinstance(exc, ValueError):
+        return 400, str(exc)
+    return None
+
+
+@app.post("/api/advisor/ask")
+async def advisor_ask(body: AskBody, user: str = Depends(auth.require_user)):
+    """The whole answer in one response. Kept for tabs opened before 1.10.0: the page now streams (below)."""
+    snapshot, files = await _ask_inputs(body)
     try:
-        result = await asyncio.to_thread(advisor.ask, body.provider_id, body.question, body.history, snapshot,
-                                         body.instrument_id, expected_level=body.expected_level, effort=body.effort,
-                                         conversation_id=body.conversation_id, turn_id=body.turn_id, files=files)
-    except advisor.LevelChanged as exc:
-        raise HTTPException(409, str(exc)) from None
-    except KeyError as exc:
-        raise HTTPException(404, str(exc)) from None
-    except (ValueError, llm.LLMError) as exc:
-        raise HTTPException(502 if isinstance(exc, llm.LLMError) else 400, str(exc)) from None
+        result = await asyncio.to_thread(_ask, body, snapshot, files)
+    except Exception as exc:
+        failure = _ask_failure(exc)
+        if failure is None:
+            raise
+        raise HTTPException(*failure) from None
     return jsonable(result)
+
+
+STREAM_KEEPALIVE_SECONDS = 15  # well inside the proxy's 120 s read timeout
+_answering: set[asyncio.Task] = set()  # running answers, kept alive even when their stream is gone
+
+
+@app.post("/api/advisor/ask/stream")
+async def advisor_ask_stream(body: AskBody, user: str = Depends(auth.require_user)):
+    """The answer as server-sent events: `step` {kind, detail} and `text` {delta} while the model works, then
+    `done` (the answer, as /api/advisor/ask returns it) or `error` {status, detail}; comments keep the
+    connection busy while the model is quiet. A browser that goes away does not stop the answer: it is
+    still saved to its conversation (Recent)."""
+    snapshot, files = await _ask_inputs(body)  # these fail as plain HTTP errors, before the stream starts
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+
+    def put(event: dict) -> None:  # called from the worker thread
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, event)
+        except RuntimeError:
+            pass  # the server is shutting down
+
+    def work() -> None:
+        try:
+            put({"type": "done", "answer": clean(_ask(body, snapshot, files, on_event=put))})
+        except Exception as exc:
+            failure = _ask_failure(exc)
+            if failure is None:
+                log.exception("streamed AI question failed")
+                failure = (500, "Server error. The details are in the server log.")
+            put({"type": "error", "status": failure[0], "detail": failure[1]})
+
+    task = asyncio.ensure_future(asyncio.to_thread(work))
+    _answering.add(task)
+    task.add_done_callback(_answering.discard)
+
+    async def events():
+        yield ": answering\n\n"  # the headers and first bytes go out at once
+        while True:
+            try:
+                batch = [await asyncio.wait_for(queue.get(), timeout=STREAM_KEEPALIVE_SECONDS)]
+            except asyncio.TimeoutError:
+                yield ": keep-alive\n\n"
+                continue
+            while not queue.empty():
+                batch.append(queue.get_nowait())
+            out = []
+            for event in batch:  # text deltas that arrived together go as one event
+                kind = event.pop("type")
+                if kind == "text" and out and out[-1][0] == "text":
+                    out[-1][1]["delta"] += event["delta"]
+                else:
+                    out.append((kind, event.get("answer", event)))
+            for kind, data in out:
+                yield f"event: {kind}\ndata: {json.dumps(data, ensure_ascii=False, allow_nan=False)}\n\n"
+                if kind in ("done", "error"):
+                    return
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 # Saved conversations: questions and answers kept in this server's database for CONVERSATION_KEEP_DAYS.
