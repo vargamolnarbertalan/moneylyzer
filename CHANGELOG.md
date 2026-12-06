@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.7.0
+- Remove a holding from its own page: a **Remove holding** card at the bottom deletes it with all its transactions and stored prices, after a confirmation that says exactly what goes and offers a backup first. The trash icon in the Holdings list still works too.
+
 ## 1.6.0
 - Gold: in Add holding, searching *gold*, *XAU* or *arany* offers **Gold (XAU)** first, for gold held as a commodity such as Revolut's XAU. Quantities are troy ounces and the suggested ID is XAU. The price is COMEX gold futures (`GC=F`) times the day's exchange rate, about 1% above the spot price a broker shows, and the holding page says so. Yahoo's XAU=F (an E-mini Utilities future, not gold) is no longer offered for these searches. No free spot-gold source can be used without an account.
 
