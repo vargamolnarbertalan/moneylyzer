@@ -45,6 +45,7 @@ export function AdvisorPage() {
   const [draft, setDraft] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
   const areaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerRef = useRef<HTMLFormElement | null>(null);
   const mounted = useRef(false);
   const busy = useRef(false);
   const [recent, setRecent] = useState(false);
@@ -110,8 +111,16 @@ export function AdvisorPage() {
       mounted.current = true;
       return;
     }
+    // Only ever down, and only as far as the top of the composer (sticky over the bottom of the screen):
+    // lining the end up with the window's bottom pulled a reader already at the bottom up by the composer's
+    // height, once for every step of a streamed answer.
+    const end = endRef.current;
+    if (!end) return;
+    const visibleBottom = composerRef.current?.getBoundingClientRect().top ?? window.innerHeight;
+    if (end.getBoundingClientRect().bottom <= visibleBottom) return;
+    end.style.scrollMarginBottom = `${Math.max(0, window.innerHeight - visibleBottom) + 8}px`;
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    endRef.current?.scrollIntoView({ block: "end", behavior: reduce ? "auto" : "smooth" });
+    end.scrollIntoView({ block: "end", behavior: reduce ? "auto" : "smooth" });
   }, [chat.messages.length, waiting, failure, steps.length, written !== ""]);
 
   const run = useCallback(
@@ -415,6 +424,7 @@ export function AdvisorPage() {
         </div>
 
         <form
+          ref={composerRef}
           className="composer"
           onSubmit={submit}
           onDragOver={(e) => {
