@@ -509,9 +509,10 @@ def render_context(ctx: dict) -> str:
 def ask(provider_id: str | None, question: str, history: list[dict], snapshot: dict,
         instrument_id: str | None = None, now: datetime | None = None, expected_level: str | None = None,
         effort: str | None = None, conversation_id: str | None = None, turn_id: str | None = None,
-        files: list[tuple[str, bytes]] | None = None) -> dict:
+        files: list[tuple[str, bytes]] | None = None, on_event=None) -> dict:
     """`effort` overrides the model's saved effort for this question only (chosen in the chat; never saved).
-    With `conversation_id` the question and its answer are saved to that conversation once answered."""
+    With `conversation_id` the question and its answer are saved to that conversation once answered, even
+    when nobody is listening any more. `on_event` streams the answer's progress (llm.complete)."""
     question = (question or "").strip()
     if not question:
         raise ValueError("Ask a question first.")
@@ -544,7 +545,8 @@ def ask(provider_id: str | None, question: str, history: list[dict], snapshot: d
     # The time travels with the question, not in the system prompt, which stays a stable cacheable prefix.
     stamp = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%d %H:%M")
     user_msg = f"Current date and time (UTC): {stamp}.\n{render_context(ctx)}\n\n<question>{focus}\n{question}\n</question>"
-    result = complete(provider, system, [*turns, {"role": "user", "content": user_msg}], attachments=parts)
+    streaming = {"on_event": on_event} if on_event else {}
+    result = complete(provider, system, [*turns, {"role": "user", "content": user_msg}], attachments=parts, **streaming)
     # Change cards the model proposed: out of the text, checked, before -> after from the current settings.
     raw = result["text"]
     limit = proposals.MAX_IMPORT_PROPOSALS if parts else proposals.MAX_PROPOSALS  # files: an import (a screenshot)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -19,10 +20,13 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from typing import Callable
 
 from analyzer import secrets_store
 from analyzer.attachments import Part, text_block
@@ -36,6 +40,10 @@ EFFORTS = ("default", "low", "medium", "high", "xhigh", "max")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\-\[\]~]{0,127}")
 MAX_TOKENS = 16000
 CLI_STDIN_LIMIT = 9_500_000  # Claude Code caps piped stdin at 10 MB (its docs); a margin for the unit
+# A streamed answer keeps the connection busy, so the proxy's 120 s read timeout no longer applies and deep
+# research may run this long. The plain (unstreamed) route keeps TIMEOUT_SECONDS.
+ANSWER_TIMEOUT_SECONDS = 600
+MAX_STEP_DETAIL = 160  # characters of a search query shown as a progress step
 
 # Claude API models on which `fallbacks: "default"` and `output_config.effort` are documented.
 FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
@@ -188,9 +196,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
-def complete(p: Provider, system: str, messages: list[dict], attachments: list[Part] | None = None) -> dict:
+def complete(p: Provider, system: str, messages: list[dict], attachments: list[Part] | None = None,
+             on_event: Callable[[dict], None] | None = None) -> dict:
     """Run one turn. messages: [{"role": "user"|"assistant", "content": str}], last one from the user.
     `attachments` go with that last message only, in the form this model's route can read.
+    With `on_event` the answer is streamed: the callback gets progress as it happens (see `_Emitter`), from
+    the thread running this call, and the answer may take up to ANSWER_TIMEOUT_SECONDS.
 
     Returns {"text", "model", "sources": [{"title", "url"}]}.
     """
@@ -198,11 +209,65 @@ def complete(p: Provider, system: str, messages: list[dict], attachments: list[P
     if not messages or messages[-1]["role"] != "user":
         raise LLMError("The conversation must end with a user message.")
     parts = attachments or []
+    emit = _Emitter(on_event) if on_event else None
     if p.kind == "claude_code":
-        return _claude_code(p, system, messages, parts)
+        return _claude_code(p, system, messages, parts, emit)
     if p.kind == "anthropic":
-        return _anthropic(p, system, messages, parts)
-    return _openai_compat(p, system, messages, parts)
+        return _anthropic(p, system, messages, parts, emit)
+    return _openai_compat(p, system, messages, parts, emit)
+
+
+class _Emitter:
+    """Progress of a streamed answer, as plain dicts:
+    {"type": "step", "kind": "thinking" | "search" | "read", "detail": str | None} and {"type": "text", "delta": str}.
+    Only what the user may see goes out: never thinking text, only a fetched page's host. A repeated step is
+    sent once. A failing listener (the browser went away) is logged once and never costs the answer."""
+
+    def __init__(self, listener: Callable[[dict], None]):
+        self._listener, self._last, self._broken = listener, None, False
+
+    def _send(self, event: dict) -> None:
+        if self._broken:
+            return
+        try:
+            self._listener(event)
+        except Exception as exc:
+            self._broken = True
+            log.warning("progress listener failed: %s", type(exc).__name__)
+
+    def step(self, kind: str, detail: str | None = None) -> None:
+        if (kind, detail) == self._last:
+            return
+        self._last = (kind, detail)
+        self._send({"type": "step", "kind": kind, "detail": detail})
+
+    def text(self, delta: str) -> None:
+        if delta:
+            self._last = None  # thinking again after some text is a new step
+            self._send({"type": "text", "delta": delta})
+
+
+def _query_detail(value) -> str | None:
+    """A search query as one short line."""
+    if not isinstance(value, str):
+        return None
+    query = " ".join(value.split())
+    return (query[:MAX_STEP_DETAIL] + "…") if len(query) > MAX_STEP_DETAIL else (query or None)
+
+
+def _host_detail(value) -> str | None:
+    """Only the host of a page the model reads: a path or query string can carry anything. Shown as the
+    fetcher reads it: a backslash, which Python and browsers/Node (WHATWG) split differently, gives no host
+    at all, and a non-ASCII host shows in its ASCII form, so a look-alike can't pass for a known site."""
+    if not isinstance(value, str) or "\\" in value:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(value.strip())
+        host = parts.hostname if parts.scheme in ("http", "https") else None
+        host = host.encode("idna").decode("ascii") if host else None
+    except (ValueError, UnicodeError):
+        return None
+    return host[:MAX_STEP_DETAIL] if host else None
 
 
 def _with_attachments(question: str, parts: list[Part], *, native: set[str], no_fetch: bool = False) -> str:
@@ -230,7 +295,7 @@ def sweep_system_files() -> None:
             log.warning("could not delete %s: %s", leftover, exc)
 
 
-def _claude_code(p: Provider, system: str, messages: list[dict], parts: list[Part]) -> dict:
+def _claude_code(p: Provider, system: str, messages: list[dict], parts: list[Part], emit: _Emitter | None = None) -> dict:
     cli = find_claude_cli()
     if cli is None:
         raise LLMError("Claude Code is not installed. Connect Claude in Settings or choose another model.")
@@ -261,6 +326,9 @@ def _claude_code(p: Provider, system: str, messages: list[dict], parts: list[Par
         # Images and PDFs only reach Claude Code as content blocks in stream-json input, and that input only
         # works with stream-json output (with plain json output it prints nothing; probed 2026-11-25, 2.1.310).
         output = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"] if binary else ["--output-format", "json"]
+        if emit:  # streamed: events as they happen, text token by token (stream-json works with either input)
+            output = [*output[:2]] if binary else []
+            output += ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         cmd = [cli, "-p", "--model", p.model, "--system-prompt-file", system_file, *output,
                "--tools", tools, "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
                "--disable-slash-commands", "--no-chrome", "--permission-prompts", "none"]
@@ -276,8 +344,12 @@ def _claude_code(p: Provider, system: str, messages: list[dict], parts: list[Par
         if len(stdin.encode("utf-8", "replace")) > CLI_STDIN_LIMIT:
             raise LLMError("The attached files are too large to send through Claude login together (10 MB once encoded). "
                            "Attach fewer or smaller files, or ask in a new conversation (the earlier messages travel too).")
-        done = subprocess.run(cmd, input=stdin, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=TIMEOUT_SECONDS, cwd=WORK_DIR, env=cli_environment())
+        if emit:
+            returncode, stdout, stderr = _run_cli_streaming(cmd, stdin, emit)
+        else:
+            done = subprocess.run(cmd, input=stdin, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=TIMEOUT_SECONDS, cwd=WORK_DIR, env=cli_environment())
+            returncode, stdout, stderr = done.returncode, _stream_result(done.stdout) if binary else done.stdout, done.stderr
     except subprocess.TimeoutExpired:
         raise LLMError("Claude took longer than 5 minutes. Try a shorter question.") from None
     except OSError as exc:
@@ -287,12 +359,100 @@ def _claude_code(p: Provider, system: str, messages: list[dict], parts: list[Par
             os.unlink(system_file)
         except OSError as exc:
             log.warning("could not delete %s: %s", system_file, exc)
-    stdout = _stream_result(done.stdout) if binary else done.stdout
     try:
-        text = parse_cli_output(done.returncode, stdout, done.stderr).replace("＠", "@")
+        text = parse_cli_output(returncode, stdout, stderr).replace("＠", "@")
     except RuntimeError as exc:
         raise LLMError(str(exc)) from None
     return {"text": text, "model": p.model, "sources": _links(text)}
+
+
+def _run_cli_streaming(cmd: list[str], stdin: str, emit: _Emitter) -> tuple[int, str, str]:
+    """Run the CLI with stream-json output, forwarding progress line by line. Returns (exit code, the
+    `result` line, stderr). Killed after ANSWER_TIMEOUT_SECONDS."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            encoding="utf-8", errors="replace", cwd=WORK_DIR, env=cli_environment())
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
+        proc.kill()
+
+    def feed() -> None:  # in its own thread: a 10 MB prompt must not block reading the output
+        try:
+            proc.stdin.write(stdin)
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass  # the CLI exited early; its exit code and output say why
+
+    errors: list[str] = []
+    workers = [threading.Thread(target=feed, daemon=True),
+               threading.Thread(target=lambda: errors.append(proc.stderr.read() or ""), daemon=True)]
+    timer = threading.Timer(ANSWER_TIMEOUT_SECONDS, expire)
+    timer.daemon = True
+    timer.start()
+    for w in workers:
+        w.start()
+    result = None
+    try:
+        for line in proc.stdout:
+            if _forward_cli_line(line, emit):
+                result = line.strip()
+        returncode = proc.wait()
+    finally:
+        timer.cancel()
+        if proc.returncode is None:
+            proc.kill()
+    for w in workers:
+        w.join(timeout=5)
+    if expired.is_set():
+        raise LLMError(f"Claude took longer than {int(ANSWER_TIMEOUT_SECONDS) // 60} minutes. Try a narrower question.")
+    if result is None:
+        # Never show what it printed instead: with --verbose those lines hold thinking, tool calls with their
+        # full URLs and tool results. Only stderr (the CLI's own messages) is worth a look, briefly.
+        log.warning("Claude Code printed no result (exit code %s)", returncode)
+        detail = "".join(errors).strip()[-200:]
+        raise LLMError(f"Claude Code stopped without an answer (exit code {returncode}). Try again." + (f" ({detail})" if detail else ""))
+    return returncode, result, "".join(errors)
+
+
+def _forward_cli_line(line: str, emit: _Emitter) -> bool:
+    """Forward one stream-json line of Claude Code as progress; True when it is the run's `result`."""
+    line = line.strip()
+    if not line.startswith("{"):
+        return False
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(event, dict):
+        return False
+    kind = event.get("type")
+    if kind == "result":
+        return True
+    if event.get("parent_tool_use_id"):
+        return False  # a sub-agent's own work (none can run today: only WebSearch/WebFetch are allowed)
+    inner = event.get("event")
+    if kind == "stream_event" and isinstance(inner, dict):
+        if inner.get("type") == "content_block_start":
+            block = inner.get("content_block")
+            if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking"):
+                emit.step("thinking")
+        elif inner.get("type") == "content_block_delta":
+            delta = inner.get("delta")
+            if isinstance(delta, dict) and delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                emit.text(delta["text"].replace("＠", "@"))
+    elif kind == "assistant":  # a whole message: tool calls arrive here with their complete input
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            given = block.get("input") if isinstance(block.get("input"), dict) else {}
+            if block.get("name") == "WebSearch":
+                emit.step("search", _query_detail(given.get("query")))
+            elif block.get("name") == "WebFetch":
+                emit.step("read", _host_detail(given.get("url")))
+    return False
 
 
 def _media_block(part: Part) -> dict:
@@ -319,7 +479,40 @@ def _stream_result(stdout: str) -> str:
 
 
 # ---------------------------------------------------------------- Claude API (official SDK)
-def _anthropic(p: Provider, system: str, messages: list[dict], parts: list[Part]) -> dict:
+def _anthropic_stream(client, params: dict, emit: _Emitter, deadline: float):
+    """One streamed request: progress as it arrives, then the whole message (the shape `create` returns)."""
+    import anthropic
+
+    try:
+        final = _anthropic_events(client, params, emit, deadline)
+    except (LLMError, anthropic.APIError):
+        raise
+    except Exception as exc:  # the SDK passes transport errors mid-stream on unwrapped (httpx ReadTimeout, ...)
+        raise LLMError(f"The Claude API connection broke off mid-answer ({type(exc).__name__}). Try again.") from None
+    if getattr(final, "stop_reason", None) is None:
+        raise LLMError("The Claude API answer was cut off before its end. Try again.")
+    return final
+
+
+def _anthropic_events(client, params: dict, emit: _Emitter, deadline: float):
+    with client.beta.messages.stream(**params) as stream:
+        for event in stream:
+            if time.monotonic() > deadline:
+                raise LLMError(f"The Claude API took longer than {int(ANSWER_TIMEOUT_SECONDS) // 60} minutes. Try a narrower question.")
+            kind = getattr(event, "type", None)
+            block = getattr(event, "content_block", None)
+            if kind == "content_block_start" and getattr(block, "type", None) in ("thinking", "redacted_thinking"):
+                emit.step("thinking")
+            elif kind == "content_block_stop" and getattr(block, "type", None) == "server_tool_use" \
+                    and getattr(block, "name", None) == "web_search":  # its query is complete only now
+                given = getattr(block, "input", None)
+                emit.step("search", _query_detail(given.get("query") if isinstance(given, dict) else None))
+            elif kind == "text" and isinstance(getattr(event, "text", None), str):
+                emit.text(event.text)
+        return stream.get_final_message()
+
+
+def _anthropic(p: Provider, system: str, messages: list[dict], parts: list[Part], emit: _Emitter | None = None) -> dict:
     import anthropic
 
     key = secrets_store.get(p.secret_name)
@@ -344,13 +537,18 @@ def _anthropic(p: Provider, system: str, messages: list[dict], parts: list[Part]
         params["fallbacks"] = "default"  # a declined request is retried on Anthropic's recommended model
     if p.can_browse:
         params["tools"] = [{"type": "web_search_20260209", "name": "web_search", "max_uses": 8}]
+    deadline = time.monotonic() + ANSWER_TIMEOUT_SECONDS
+
+    def send(params: dict):
+        return client.beta.messages.create(**params) if emit is None else _anthropic_stream(client, params, emit, deadline)
+
     try:
-        response = client.beta.messages.create(**params)
+        response = send(params)
         for _ in range(5):  # server-side tool loop paused: resend to let it continue
             if response.stop_reason != "pause_turn":
                 break
             params["messages"] = params["messages"][:len(messages)] + [{"role": "assistant", "content": response.content}]
-            response = client.beta.messages.create(**params)
+            response = send(params)
     except anthropic.AuthenticationError:
         raise LLMError("The Claude API rejected the key. Check it in Settings.") from None
     except anthropic.PermissionDeniedError:
@@ -381,25 +579,86 @@ def _anthropic(p: Provider, system: str, messages: list[dict], parts: list[Part]
 
 
 # ---------------------------------------------------------------- OpenAI-compatible (cloud + local)
-def _openai_compat(p: Provider, system: str, messages: list[dict], parts: list[Part]) -> dict:
+def _openai_compat(p: Provider, system: str, messages: list[dict], parts: list[Part], emit: _Emitter | None = None) -> dict:
     """Images go as data URLs (vision models read them); PDFs as their text. If the provider refuses the
     images (a model without vision), the question goes once more with a note in their place."""
+    def call(parts: list[Part]) -> dict:
+        try:
+            return _openai_call(p, system, messages, parts, emit)
+        except _StreamRefused:  # e.g. OpenAI's "organization must be verified to stream": the whole answer at once
+            return _openai_call(p, system, messages, parts, None)
+
     try:
-        return _openai_call(p, system, messages, parts)
+        return call(parts)
     except _ImagesRefused:
         noted = [x if x.kind != "image" else Part("note", x.name, x.size, note="an image this model cannot read") for x in parts]
-        return _openai_call(p, system, messages, noted)
+        return call(noted)
 
 
 class _ImagesRefused(Exception):
     pass
 
 
+class _StreamRefused(Exception):
+    pass
+
+
 MAX_ANSWER_BYTES = 8_000_000  # a long answer is ~100 KB; reasoning models' extra fields stay far below this
 MAX_ERROR_BYTES = 64_000
+SSE_START = re.compile(rb"\s*(?:data:|event:|:)")  # an event stream, whatever its content type says
+MAX_SSE_LINE = 1_000_000  # one streamed chunk is a few hundred bytes
 
 
-def _openai_call(p: Provider, system: str, messages: list[dict], parts: list[Part]) -> dict:
+def _openai_stream(resp, p: Provider, emit: _Emitter) -> tuple[str, str | None]:
+    """Read a Chat Completions SSE stream: (the joined text, the model it names). Bounded in bytes and time."""
+    deadline = time.monotonic() + ANSWER_TIMEOUT_SECONDS
+    texts, model, total, finished = [], None, 0, False
+    while True:
+        line = resp.readline(MAX_SSE_LINE + 1)
+        if not line:
+            break
+        total += len(line)
+        if total > MAX_ANSWER_BYTES:
+            raise LLMError(f"The answer from {p.base_url} is larger than {MAX_ANSWER_BYTES // 1_000_000} MB; not read.")
+        if len(line) > MAX_SSE_LINE:
+            raise LLMError(f"Bad response from {p.base_url}: a streamed line over 1 MB.")
+        if time.monotonic() > deadline:
+            raise LLMError(f"{p.name} took longer than {int(ANSWER_TIMEOUT_SECONDS) // 60} minutes. Try a narrower question.")
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            continue  # comments, keep-alives, event names
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            finished = True
+            break
+        try:
+            chunk = json.loads(data.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if chunk.get("error"):
+            raise LLMError(f"Provider error: {_error_message(json.dumps(chunk))}")
+        if model is None and isinstance(chunk.get("model"), str):
+            model = chunk["model"]
+        choices = chunk.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+        if choice.get("finish_reason"):
+            finished = True  # some servers end here and never send [DONE]
+        delta = choice.get("delta")
+        if not isinstance(delta, dict):
+            continue
+        if delta.get("reasoning_content") or delta.get("reasoning"):  # DeepSeek, vLLM / OpenRouter: never shown
+            emit.step("thinking")
+        if isinstance(delta.get("content"), str) and delta["content"]:
+            texts.append(delta["content"])
+            emit.text(delta["content"])
+    if not finished:  # the connection closed cleanly half-way: what came is not the whole answer
+        raise LLMError(f"The answer from {p.base_url} was cut off before its end. Try again.")
+    return "".join(texts).strip(), model
+
+
+def _openai_call(p: Provider, system: str, messages: list[dict], parts: list[Part], emit: _Emitter | None = None) -> dict:
     key = secrets_store.get(p.secret_name)
     headers = {"Content-Type": "application/json", "User-Agent": "moneylyzer"}
     if key:
@@ -414,13 +673,25 @@ def _openai_call(p: Provider, system: str, messages: list[dict], parts: list[Par
     body = json.dumps({
         "model": p.model,
         "messages": [{"role": "system", "content": system}] + turns,
-        "stream": False,
+        "stream": emit is not None,
     }).encode("utf-8")
     url = p.base_url.rstrip("/") + "/chat/completions"
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    streamed = None
     try:
         with _opener.open(request, timeout=TIMEOUT_SECONDS) as resp:
-            raw = resp.read(MAX_ANSWER_BYTES + 1)  # a hostile or broken server could send gigabytes
+            if emit is not None and resp.headers.get_content_type() == "text/event-stream":
+                streamed = _openai_stream(resp, p, emit)
+            else:  # unstreamed, or a server that ignores "stream" and answers in one piece
+                raw = resp.read(MAX_ANSWER_BYTES + 1)  # a hostile or broken server could send gigabytes
+        if streamed is None and emit is not None and SSE_START.match(raw):
+            if len(raw) > MAX_ANSWER_BYTES:  # an event stream sent under another content type
+                raise LLMError(f"The answer from {p.base_url} is larger than {MAX_ANSWER_BYTES // 1_000_000} MB; not read.")
+            streamed = _openai_stream(io.BytesIO(raw), p, emit)
+        if streamed is not None:
+            if not streamed[0]:
+                raise LLMError("The model returned no text.")
+            return {"text": streamed[0], "model": streamed[1] or p.model, "sources": _links(streamed[0])}
         if len(raw) > MAX_ANSWER_BYTES:
             raise LLMError(f"The answer from {p.base_url} is larger than {MAX_ANSWER_BYTES // 1_000_000} MB; not read.")
         data = json.loads(raw.decode("utf-8", "replace"))
@@ -428,6 +699,8 @@ def _openai_call(p: Provider, system: str, messages: list[dict], parts: list[Par
         detail = _error_message(exc.read(MAX_ERROR_BYTES).decode("utf-8", "replace"))
         if exc.code in (400, 401, 403) and re.search(r"api.?key|auth", detail, re.I):
             raise LLMError(f"The provider rejected the API key ({exc.code}): {detail}") from None
+        if emit is not None and exc.code in (400, 403, 422) and re.search(r"stream", detail, re.I):
+            raise _StreamRefused() from None
         if images and exc.code in (400, 415, 422):
             raise _ImagesRefused() from None  # most likely a model without vision: try again without the images
         raise LLMError(f"Provider error {exc.code}: {detail}") from None
@@ -436,6 +709,8 @@ def _openai_call(p: Provider, system: str, messages: list[dict], parts: list[Par
         raise LLMError(f"Could not reach {p.base_url}: {exc.reason}.{hint}") from None
     except (TimeoutError, json.JSONDecodeError) as exc:
         raise LLMError(f"Bad or slow response from {p.base_url}: {exc}") from None
+    except (http.client.HTTPException, ConnectionError) as exc:  # a stream cut off half-way
+        raise LLMError(f"Bad or slow response from {p.base_url} ({type(exc).__name__}).") from None
     try:
         text = (data["choices"][0]["message"].get("content") or "").strip()
     except (KeyError, IndexError, TypeError, AttributeError):

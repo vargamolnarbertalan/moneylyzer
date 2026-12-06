@@ -181,3 +181,16 @@ test("a bullet typed as the dot character is a list too", () => {
   const dot = String.fromCharCode(0x2022);
   assert.deepEqual(kinds(parseBlocks([`${dot} a`, `${dot} b`].join(String.fromCharCode(10)))), ["list"]);
 });
+
+// ---------------------------------------------------------------- linear time (security review of M-18)
+test("a heading's closing hashes go, a hash inside the text stays", () => {
+  const texts = parseBlocks(["## Title ##", "## C#", "### ###", "## Spaced   "].join(String.fromCharCode(10))).map((b) => (b as { text?: string }).text);
+  assert.deepEqual(texts, ["Title", "C#", "", "Spaced"]);
+});
+
+test("long runs of spaces parse quickly (the preview re-parses the answer many times)", () => {
+  const spaces = " ".repeat(40000);
+  const start = Date.now();
+  parseBlocks(["# a" + spaces + "b", "text" + spaces + "x", "more"].join(String.fromCharCode(10)));
+  assert.ok(Date.now() - start < 150, `took ${Date.now() - start} ms`);
+});
