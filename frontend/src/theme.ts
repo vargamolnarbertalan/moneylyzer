@@ -18,6 +18,8 @@ function sync(): void {
   if (theme === applied) return;
   applied = theme;
   document.documentElement.dataset.theme = theme;
+  // The browser's own bars match the tab bar (--surface-solid) in each theme.
+  document.querySelector('meta[name="theme-color"]')?.setAttribute("content", theme === "light" ? "#ffffff" : "#151829");
   try {
     window.localStorage.setItem(MIRROR, theme);
   } catch {
