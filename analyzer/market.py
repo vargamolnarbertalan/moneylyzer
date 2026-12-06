@@ -223,6 +223,19 @@ def download_fx_history(currency: str) -> tuple[pd.DataFrame, str | None]:
 # Yahoo quote types the app can hold, mapped to its asset types (anything else is not offered).
 SEARCH_TYPES = {"EQUITY": "stock", "ETF": "etf", "MUTUALFUND": "mutual_fund", "FUTURE": "commodity"}
 _search_cache: dict[str, tuple[float, list[dict]]] = {}
+
+# Gold held as a commodity (Revolut's XAU, in troy ounces). No free, keyless spot source works (ECB/Frankfurter has
+# no gold, Stooq blocks scripts, Revolut has no API, goldapi.dev's history is paid: checked 2026-12-05), so it is
+# priced from Yahoo's continuous COMEX gold future, USD per troy ounce, times USD/HUF: about 1% above spot.
+GOLD_PRESET = {"symbol": "GC=F", "name": "Gold (XAU)", "type": "commodity",
+               "exchange": "COMEX gold futures, USD per troy ounce"}
+GOLD_WORDS = {"gold", "xau", "xauusd", "xauhuf", "xaueur", "arany", "aranyar", "aranyár"}
+# Yahoo answers "XAU" with XAU=F, the E-mini Utilities Select Sector future: nothing to do with gold.
+NOT_GOLD = {"XAU=F"}
+
+
+def _is_gold_query(query: str) -> bool:
+    return any(word in GOLD_WORDS for word in re.split(r"[^a-záéíóöőúüű]+", query.lower()) if word)
 SEARCH_TTL = 600.0
 
 
@@ -262,6 +275,9 @@ def search_instruments(query: str, limit: int = 8) -> list[dict]:
     if hit and now - hit[0] < SEARCH_TTL:
         return hit[1]
     out: list[dict] = []
+    gold = _is_gold_query(q)
+    if gold:
+        out.append(dict(GOLD_PRESET))
     upper = q.upper()
     if ISIN_RE.fullmatch(upper) and upper.startswith("HU"):
         out.append({"symbol": f"fund:{upper}", "name": f"Hungarian investment fund {upper}", "type": "mutual_fund",
@@ -279,6 +295,8 @@ def search_instruments(query: str, limit: int = 8) -> list[dict]:
         symbol = str(item.get("symbol") or "").strip()
         if not kind or not symbol or ":" in symbol:
             continue
+        if gold and (symbol == GOLD_PRESET["symbol"] or symbol in NOT_GOLD):
+            continue  # the preset already stands for GC=F; XAU=F isn't gold
         name = str(item.get("longname") or item.get("shortname") or "")
         if kind == "commodity" and (not symbol.endswith("=F") or "single stock" in name.lower() or "stock fut" in name.lower()):
             continue  # only Yahoo's continuous commodity futures (GC=F); not single-stock or dated contracts

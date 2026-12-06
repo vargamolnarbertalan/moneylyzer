@@ -132,6 +132,8 @@ When you point to a place in the app, use these names.
   has been invested a year on average, otherwise the period's return, not annualised), value over time
   (daily, or minute/hour steps for up to a year), allocation and the holdings table; the reporting
   currency can be switched in the page header. A refresh button in the header fetches prices now.
+- Gold held as a commodity (such as Revolut's XAU) is the "Gold (XAU)" holding: troy ounces, priced from COMEX
+  gold futures (GC=F, USD) times the exchange rate, about 1% above the spot price a broker shows.
 - Holdings: every holding; "Add holding" opens a wizard (find the instrument, then the first purchase
   with its date, units, price and platform). Holdings can be edited or deleted here.
 - Holding: a holding's own page, opened from any list: price chart (with an interval picker), its

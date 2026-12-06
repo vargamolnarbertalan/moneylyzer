@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.6.0
+- Gold: in Add holding, searching *gold*, *XAU* or *arany* offers **Gold (XAU)** first, for gold held as a commodity such as Revolut's XAU. Quantities are troy ounces and the suggested ID is XAU. The price is COMEX gold futures (`GC=F`) times the day's exchange rate, about 1% above the spot price a broker shows, and the holding page says so. Yahoo's XAU=F (an E-mini Utilities future, not gold) is no longer offered for these searches. No free spot-gold source can be used without an account.
+
 ## 1.5.0
 - P/L in the holding's own currency: a foreign holding now also shows its P/L the way a broker app does (TKO: +44,12% in USD at Revolut), next to the main figure in your reporting currency (+24,43% in HUF). The holding page adds "In USD +44,12% · currency effect −19,69 pt", and the Overview holdings table a small "USD +44,12%" line under each foreign holding's P/L. The gap is how the exchange rate moved since you bought; both figures are right. The AI analyst can explain it too.
 

@@ -9,6 +9,7 @@ import { Link } from "../router";
 import { Alert } from "./Alert";
 import { Card } from "./Card";
 import { Select } from "./Select";
+import { idHint, symbolNote, unitsLabel } from "../symbols";
 
 // Add a holding in small steps: what -> when -> price -> platform -> notes -> review.
 // Saves the holding (POST /api/instruments) and its first purchase (POST /api/lots) at the end.
@@ -238,9 +239,10 @@ export function AddHoldingWizard({ existing, onClose, onSaved }: { existing: rea
               <input id={`${uid}date`} type="date" value={d.date} max={localISODate()} onChange={(e) => set("date", e.target.value)} required />
             </div>
             <div className="field">
-              <label htmlFor={`${uid}qty`}>Units bought</label>
+              <label htmlFor={`${uid}qty`}>{unitsLabel(d.symbol)}</label>
               <input id={`${uid}qty`} inputMode="decimal" autoComplete="off" value={d.quantity} onChange={(e) => set("quantity", e.target.value)} placeholder="e.g. 12 or 0.5" aria-describedby={`${uid}qtyh`} />
               <span id={`${uid}qtyh`} className="help">
+                {symbolNote(d.symbol) ? "1 troy ounce = 31.1035 g. " : ""}
                 Bought it several times? Enter the first purchase now and add the others on the holding's page.
               </span>
             </div>
@@ -381,7 +383,7 @@ function WhatStep({ d, setD, taken, savedHolding }: { d: Draft; setD: (f: (x: Dr
   };
 
   const pick = (r: LookupResult) => {
-    setD((x) => ({ ...x, manual: false, symbol: r.symbol, name: r.name, type: r.type, id: suggestId(r.symbol, taken), currency: "", divisor: 1, quoteCcy: "" }));
+    setD((x) => ({ ...x, manual: false, symbol: r.symbol, name: r.name, type: r.type, id: suggestId(idHint(r.symbol), taken), currency: "", divisor: 1, quoteCcy: "" }));
     void checkPrice(r.symbol);
   };
 
@@ -490,6 +492,7 @@ function WhatStep({ d, setD, taken, savedHolding }: { d: Draft; setD: (f: (x: Dr
             )}
             {quoteError && <span className="muted">No price found yet ({quoteError}). You can still save it.</span>}
           </div>
+          {symbolNote(d.symbol) && <p className="wide help">{symbolNote(d.symbol)}</p>}
         </div>
       )}
     </>

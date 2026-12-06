@@ -9,6 +9,7 @@ import { AiMark } from "../components/AiMark";
 import { Card, CardHeader } from "../components/Card";
 import { Explain } from "../components/Explain";
 import { currencySplit, points } from "../pnl";
+import { symbolNote, unitsText } from "../symbols";
 import { HoldingChip } from "../components/HoldingChip";
 import { ArrowLeft } from "lucide-react";
 import { MetricsCard, ScenariosCard } from "../components/Metrics";
@@ -96,8 +97,11 @@ export function HoldingPage({ id }: { id: string }) {
           </div>
         </div>
         {row?.closed && <span className="badge">Closed</span>}
-        <span className="src">{sourceLabel(row?.price_source)}</span>
+        <span className="src" title={symbolNote(inst.market_symbol) ?? undefined}>
+          {sourceLabel(row?.price_source)}
+        </span>
       </div>
+      {symbolNote(inst.market_symbol) && <p className="sub">{symbolNote(inst.market_symbol)}</p>}
 
       {row?.check && (
         <div style={{ marginBottom: "var(--gap)" }}>
@@ -167,7 +171,7 @@ function Stats({ row, currency, base }: { row: Row | null; currency: string; bas
         <div className="mid">
           <Tween value={row?.value_base} format={(v) => money(v, base)} unit={base} />
         </div>
-        <div className="sub">{isNum(row?.quantity) ? `${qty(row?.quantity)} units` : "—"}</div>
+        <div className="sub">{isNum(row?.quantity) ? unitsText(row?.symbol, row.quantity, qty(row.quantity)) : "—"}</div>
       </Card>
       <Card>
         <div className="k">
