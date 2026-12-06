@@ -65,6 +65,9 @@
   box-sizing: border-box;
 }
 html {
+  /* what the browser shows past the page (overscroll, iPhone status bar and toolbar areas): the tab bar's colour,
+     like the theme-color meta (2026-12-06 mock #5); <body> paints the page itself */
+  background-color: var(--surface-solid);
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
   /* The page never scrolls sideways: iPhone Safari ignores overflow on <body> alone, so anything that
@@ -2688,21 +2691,6 @@ input[type="radio"],
 .chip:disabled {
   opacity: 0.55;
 }
-.chip.chip-more {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  background: transparent;
-  border-style: dashed;
-  border-color: var(--muted);
-}
-.chip.chip-more svg {
-  width: 14px;
-  height: 14px;
-}
-.chip.chip-more svg.flip {
-  transform: rotate(180deg);
-}
 .advisor-layout {
   display: grid;
   grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
@@ -2726,6 +2714,91 @@ input[type="radio"],
   flex-wrap: wrap;
   gap: 8px 12px;
   align-items: center;
+  flex: 1;
+  /* the action row: a divider sets it apart from the conversation starters below (2026-12-06 mock #2) */
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+/* pushes the action buttons to the right of the "what this model sees" pill */
+.chat-head-gap {
+  flex: 1;
+}
+.starters-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+/* Conversation starters: a different shape from the action pills (rounded rectangle, gradient outline) */
+.starter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  background: linear-gradient(var(--surface-solid), var(--surface-solid)) padding-box, var(--grad) border-box;
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13px;
+}
+.starter-btn svg {
+  width: 16px;
+  height: 16px;
+  color: var(--accent2);
+}
+.starter-btn:disabled {
+  opacity: 0.55;
+}
+.starters-pop {
+  width: min(520px, calc(100vw - 24px));
+}
+.starters-pop .muted {
+  color: var(--muted);
+}
+.starter-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+.starter-grid button {
+  min-height: 40px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+}
+.starter-grid button:hover {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+}
+.share-pop .explain-title,
+.starters-pop .explain-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.explain-title svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.explain-title .warn-ico {
+  color: var(--warn);
+}
+.explain-title .ok-ico {
+  color: var(--up);
+}
+.explain-title .spark-ico {
+  color: var(--accent2);
+}
+.share-pill {
+  border: 0;
+  cursor: pointer;
 }
 .focus-chip {
   display: inline-flex;
@@ -4694,8 +4767,9 @@ a.news-card:hover {
 .share-pill:hover {
   background: color-mix(in srgb, var(--text) 14%, transparent);
 }
-.share-warn {
-  margin: 0 0 10px;
+/* a holding's price-source note (gold: COMEX futures) keeps the page gap to the cards below (2026-12-06 mock #4) */
+.symbol-note {
+  margin: 8px 0 var(--gap);
 }
 .advisor-layout {
   grid-template-columns: minmax(0, 1fr) !important;

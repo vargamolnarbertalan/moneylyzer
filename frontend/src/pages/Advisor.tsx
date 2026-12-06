@@ -1,8 +1,10 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { Check, ChevronDown, Copy, Download, ExternalLink, History, Paperclip, ShieldAlert, ShieldCheck, SlidersHorizontal, X } from "lucide-react";
+import { Check, Copy, Download, ExternalLink, History, Paperclip, SlidersHorizontal, X } from "lucide-react";
 import { RecentConversations } from "../components/ai/RecentConversations";
+import { SharePopover } from "../components/ai/SharePopover";
+import { StartersPopover } from "../components/ai/StartersPopover";
 import { AI_ANSWER_NOTE } from "../legal";
-import { MAX_QUESTION, QUICK_PROMPTS, QUICK_PROMPTS_SHOWN, clearChat, conversationLevel, conversationMarkdown, freshChat, historyBefore, loadChat, memoryStart, newId, safeUrl, saveChat, takeQueuedQuestion, type Chat, type ChatMessage } from "../advisor";
+import { MAX_QUESTION, QUICK_PROMPTS, clearChat, conversationLevel, conversationMarkdown, freshChat, historyBefore, loadChat, memoryStart, newId, safeUrl, saveChat, takeQueuedQuestion, type Chat, type ChatMessage } from "../advisor";
 import { copyText, downloadText } from "../clipboard";
 import { MAX_FILES, MAX_TOTAL_BYTES, addFiles, fileSize, type PendingFile } from "../attachments";
 import { ApiError, FULL_DETAIL_ITEMS, RELATIVE_ITEMS, endpoints, errorMessage, type Effort, type ProposalCard, type Provider } from "../api";
@@ -35,7 +37,6 @@ export function AdvisorPage() {
   const areaRef = useRef<HTMLTextAreaElement | null>(null);
   const mounted = useRef(false);
   const busy = useRef(false);
-  const [allPrompts, setAllPrompts] = useState(false);
   const [recent, setRecent] = useState(false);
   const recentBtn = useRef<HTMLButtonElement | null>(null);
   // Files for the next question (sent with it only); the last question's files stay for "Try again".
@@ -73,8 +74,6 @@ export function AdvisorPage() {
       }
     });
   };
-  const prompts = allPrompts ? QUICK_PROMPTS : QUICK_PROMPTS.slice(0, QUICK_PROMPTS_SHOWN);
-  const hiddenPrompts = QUICK_PROMPTS.length - QUICK_PROMPTS_SHOWN;
 
   const list: Provider[] = providers.data ?? [];
   const holdingName = holdingId ? (live.snapshot?.rows.find((r) => r.id === holdingId)?.name ?? holdingId) : null;
@@ -259,16 +258,8 @@ export function AdvisorPage() {
       <Card as="section" className="chat" aria-label="AI analyst chat">
         <div className="chat-head">
           <div className="chat-head-side">
-            {selected && (
-              <Link className={selected.data_level === "full" && !selected.local ? "share-pill warn" : "share-pill"} to="/privacy#ai">
-                {selected.data_level === "full" ? <ShieldAlert aria-hidden="true" /> : <ShieldCheck aria-hidden="true" />}
-                <span>
-                  {selected.local ? "Local model · " : ""}
-                  {selected.data_level === "full" ? "Shares full detail" : "Shares relative figures"}
-                </span>
-                <span className="sr-only"> — change on the Data &amp; privacy page</span>
-              </Link>
-            )}
+            {selected && <SharePopover provider={selected} />}
+            <span className="chat-head-gap" aria-hidden="true" />
             <Link className="btn ghost small" to="/settings#ai">
               <SlidersHorizontal aria-hidden="true" />
               Models, rules &amp; persona
@@ -331,40 +322,9 @@ export function AdvisorPage() {
         )}
         {providers.error && !providers.data && <Alert tone="err">Could not load the models: {providers.error}</Alert>}
 
-        <div className="chips" role="group" aria-label="Quick questions">
-          {prompts.map((q) => (
-            <button key={q.label} type="button" className="chip" onClick={() => send(q.question)} disabled={waiting || reading}>
-              {q.label}
-            </button>
-          ))}
-          {hiddenPrompts > 0 && (
-            <button
-              key="more"
-              type="button"
-              className="chip chip-more"
-              aria-expanded={allPrompts}
-              onClick={(e) => {
-                const group = e.currentTarget.parentElement;
-                setAllPrompts((v) => !v);
-                // the revealed questions appear before this button: take focus to the first of them
-                if (!allPrompts) requestAnimationFrame(() => group?.querySelectorAll<HTMLButtonElement>("button.chip")[QUICK_PROMPTS_SHOWN]?.focus());
-              }}
-            >
-              More questions
-              <ChevronDown aria-hidden="true" className={allPrompts ? "flip" : undefined} />
-            </button>
-          )}
+        <div className="starters-row">
+          <StartersPopover prompts={QUICK_PROMPTS} disabled={waiting || reading} onPick={send} />
         </div>
-
-        {selected?.data_level === "full" && !selected.local && (
-          <Alert tone="warn" className="share-warn">
-            <b>Full detail is on for {selected.name}.</b> Each question sends your {FULL_DETAIL_ITEMS} to its provider, linked to
-            your account there.{" "}
-            <Link className="btn ghost small" to="/privacy#ai">
-              Change
-            </Link>
-          </Alert>
-        )}
 
         {holdingId && (
           <div className="focus-chip">
@@ -380,7 +340,7 @@ export function AdvisorPage() {
           {empty && !waiting && (
             <div className="empty">
               <b>Ask about your portfolio, a holding or the markets</b>
-              The AI analyst sees your holdings ({RELATIVE_ITEMS}, unless you turned on full detail for the model), market benchmarks and recent news. Pick a quick question or type your own.
+              The AI analyst sees your holdings ({RELATIVE_ITEMS}, unless you turned on full detail for the model), market benchmarks and recent news. Pick a conversation starter or type your own.
             </div>
           )}
           {chat.messages.map((m, i) => (
