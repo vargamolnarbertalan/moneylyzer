@@ -102,7 +102,7 @@ export function HoldingPage({ id }: { id: string }) {
           {sourceLabel(row?.price_source)}
         </span>
       </div>
-      {symbolNote(inst.market_symbol) && <p className="sub">{symbolNote(inst.market_symbol)}</p>}
+      {symbolNote(inst.market_symbol) && <p className="sub symbol-note">{symbolNote(inst.market_symbol)}</p>}
 
       {row?.check && (
         <div style={{ marginBottom: "var(--gap)" }}>

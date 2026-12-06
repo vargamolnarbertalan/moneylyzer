@@ -37,7 +37,7 @@ export interface QuickPrompt {
 
 // What paid portfolio tools sell (diversification and risk scores, SWOT-style reviews, stress tests, goal
 // planners, fee analysers, rebalancing checks), written as prompts the analyst can answer from the data it
-// gets. The Overview card shows the first three; the AI analyst page shows QUICK_PROMPTS_SHOWN before "More".
+// gets. The Overview card shows the first three; the AI analyst page has all of them behind its "Conversation starters" button.
 export const QUICK_PROMPTS: readonly QuickPrompt[] = [
   {
     label: "Daily briefing",
@@ -99,7 +99,6 @@ export const QUICK_PROMPTS: readonly QuickPrompt[] = [
     question: "What should I watch next: upcoming events, price levels and news that could affect my holdings, with dates where known.",
   },
 ];
-export const QUICK_PROMPTS_SHOWN = 6;
 
 export function newId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
