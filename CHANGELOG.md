@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.9.0
+- AI answers render GitHub-style Markdown: tables (they scroll sideways on a phone instead of breaking words), nested and task lists, quotes that hold lists and code, code blocks with their language, strikethrough, footnotes and more. Tables used to come out as one line of pipes. Links still show as text with their address and aren't clickable, and images are never loaded.
+
 ## 1.8.0
 - AI analyst: the "Shares full detail" pill opens a short explanation with a link to Data & privacy, instead of an amber box that was always on screen. Your actions sit in their own row; the ready-made questions are behind one **Conversation starters** button that opens all twelve.
 - Gold: more space between the price note and the cards below it.
