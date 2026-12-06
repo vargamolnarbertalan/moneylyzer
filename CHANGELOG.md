@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.10.1
+- AI analyst: while an answer streams in, the chat no longer jumps up a little at every new step. It only scrolls down, and only far enough to keep the newest step above the message box.
+
 ## 1.10.0
 - AI analyst: answers stream in. While the analyst works you see what it is doing (Thinking, Searching the web: “the query”, Reading a site's name, Writing the answer) and the text as it is written, with the finished answer replacing it. Long research no longer ends in a “did not return a complete response within 120 seconds” error from the proxy: the connection stays busy, and a streamed answer may take up to 10 minutes. Suggested changes appear as buttons once the answer is complete. If the connection drops anyway, the answer is still saved and appears under **Recent**.
 - AI answers: quotes have a neutral grey bar, as GitHub draws them.
