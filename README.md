@@ -4,7 +4,7 @@
 
 # Moneylyzer
 
-**Your portfolio, on your own server.**<br>
+**The open-source portfolio dashboard for your own server.**<br>
 Live value and profit in any currency, honest charts, and an AI analyst you connect yourself.
 
 [![Release](https://img.shields.io/github/v/release/vargamolnarbertalan/moneylyzer?color=8b6cff&label=release)](https://github.com/vargamolnarbertalan/moneylyzer/releases)
@@ -61,7 +61,8 @@ day's exchange rate. For a foreign stock you see your profit in both currencies,
 
 Ask about your portfolio, a holding or the news. Use your Claude subscription, an API key (Claude, OpenAI, Gemini,
 Mistral, Groq, OpenRouter, DeepSeek, xAI) or a **local model** through Ollama or LM Studio. A model sees only weights
-and percentages until you allow more. Your own rules apply to every answer.
+and percentages until you allow more. It can also suggest changes, such as the trades on a broker screenshot: nothing is
+saved until you approve it. Your own rules apply to every answer.
 
 </td>
 <td><img src="docs/images/analyst.webp" alt="A conversation with the AI analyst"></td>
@@ -109,7 +110,8 @@ backup and restore, dark and light themes, and a phone layout that isn't an afte
 
 **Not yet**, if you need one of these:
 
-- a broker connection: you add transactions by hand or from a CSV file
+- an automatic broker connection: you add transactions yourself, from a CSV file, or by giving the AI analyst a broker
+  screenshot or statement and approving what it read
 - several users in one installation: it has one account
 - tax reports or real-time trading: quotes come from Yahoo Finance and can be about 15 minutes late
 - US-style numbers: amounts are shown as `1 234,56`
