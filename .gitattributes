@@ -1,0 +1,4 @@
+# The same line endings for everyone, on every system
+* text=auto eol=lf
+*.png binary
+*.webp binary
