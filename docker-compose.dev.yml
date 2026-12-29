@@ -1,0 +1,6 @@
+# Build the image from this folder instead of downloading it:
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d --build
+services:
+  app:
+    build: .
+    image: moneylyzer:dev

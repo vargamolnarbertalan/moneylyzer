@@ -1,0 +1,35 @@
+name: Something doesn't work
+description: A wrong figure, an error, a layout that breaks
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Please leave out real holdings, amounts, account names and API keys. Made-up numbers that show the problem are perfect."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can I see it too?
+      placeholder: "1. Open Holdings\n2. ..."
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: At the bottom of the side panel, or Settings → About
+    validations: { required: true }
+  - type: input
+    id: where
+    attributes:
+      label: Browser and device
+      placeholder: Safari on an iPhone 15
+  - type: textarea
+    id: log
+    attributes:
+      label: Server log, if there is an error
+      description: "docker logs moneylyzer --tail 50"
+      render: text
